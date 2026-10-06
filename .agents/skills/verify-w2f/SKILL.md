@@ -1,6 +1,6 @@
 ---
 name: verify-w2f
-description: Verify W2F cloud management, HTTPS authentication, and runtime isolation, or inject synthetic WeChat text at the reader boundary to test downstream Worker processing, persistence, and replay. Verify actual client uploads and ordered cloud sending with a disposable Postgres stack and private Feishu HTTP fixture. Use after cloud/client changes or when message tests need a controllable source.
+description: Verify W2F cloud management, HTTPS authentication, and runtime isolation; synthetic reader-to-Worker processing and replay; actual client uploads and cloud sending against a disposable Postgres/Feishu fixture; or explicitly authorized real server, Feishu and Mac collection checks. Use after cloud/client changes or to verify the text message chain.
 ---
 
 # Verify W2F
@@ -14,7 +14,7 @@ Run from the **v0.4.0 development checkout**, never main. Read [features/README.
 - Mock a WeChat message, test collection processing or replay: follow [Synthetic source messages](features/synthetic-messages.md). Its `messages.py collect` drives the new client's local queue; `drive` exercises the legacy Worker with a synthetic Feishu CLI. Both need no Docker, browser or real account.
 - Legacy `agents.manage` UI controls: use the separate browser harness in the feature map.
 
-The cloud exposes deployment status, administrator Basic authentication, device-authenticated text intake and message queries. Restricted operator commands provision and disable users/devices/bindings. The client persists receipts and retains confirmed copies for seven days. The independent cloud sender supports text delivery; its default verification uses a simulated Feishu HTTP service. Full management UI and real Feishu reception remain separate milestones.
+The cloud exposes deployment status, administrator Basic authentication, device-authenticated text intake and message queries. Restricted operator commands provision and disable users/devices/bindings. The client persists receipts and retains confirmed copies for seven days. The independent cloud sender supports text delivery; its default verification uses a simulated Feishu HTTP service. Real reception uses the live recipe and requires receiving-user confirmation. Full management UI remains a separate milestone.
 
 ## Launch
 

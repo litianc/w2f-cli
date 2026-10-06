@@ -20,6 +20,8 @@ Invoke `.venv-cloud/bin/python .agents/skills/verify-w2f/scripts/live.py` with `
 
 ## M4
 
+Before preparation, check whether main already monitors that source. If so, resolve the overlap with the user: keeping main active also forwards the sample through its old target; pausing and resuming delays that copy because the old cursor catches up. Use a separate source group when test text must stay entirely out of main. Preserve existing controls until the user explicitly chooses a change.
+
 Use a distinct `.v040-live/m4` state with the same private config, `prepare --mode wechat`. Preparation records the real reader's current source boundary; historical messages are not imported. Only after this succeeds ask the user to send a new marked text in the chosen WeChat test group.
 
 Run `collect`, then `deliver` and `replay` as above. Ask for real Feishu visibility confirmation. For recovery, request one more new marked WeChat message, run `collect --offline`, inspect nonempty pending data and the recorded upload failure, then run `deliver` to resume. Offline injection denies network only in that upload subprocess; it changes no system network settings and does not stop the server. Record this precise fault boundary.
