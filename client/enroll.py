@@ -25,6 +25,11 @@ def save(path, value):
             os.close(fd)
 
 
+def clear_proof(root):
+    (root/'enrollment-credentials.json').unlink(missing_ok=True)
+    (root/'enrollment-pending.json').unlink(missing_ok=True)
+
+
 def enroll(collector, reader, account, probe_talker, url, ca_file, code_file=None):
     if not collector.path.exists():
         collector.initialize(reader,account)
@@ -49,6 +54,7 @@ def enroll(collector, reader, account, probe_talker, url, ca_file, code_file=Non
         observed = uploader._request(transport,'/api/v1/enrollment')
         if observed['device_id'] != saved['device_id'] or observed['user_id'] != saved['user_id']:
             raise CollectionError('enrollment_conflict', '登记结果不匹配；保留原数据')
+        clear_proof(collector.root)
         return observed
     with collector.database() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -99,6 +105,5 @@ def enroll(collector, reader, account, probe_talker, url, ca_file, code_file=Non
     save(result_path,observed)
     # Persistent upload credentials now live in private cloud.json. Remove the
     # consumed code and redundant token file only after the confirmed result.
-    credentials_file.unlink(missing_ok=True)
-    pending_path.unlink(missing_ok=True)
+    clear_proof(collector.root)
     return observed

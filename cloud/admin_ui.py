@@ -10,6 +10,7 @@ from fastapi import Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
+from cloud.admin import check_origin, read_body
 from cloud.enrollment import Enrollment
 from cloud.store import StoreError
 from w2f_protocol.ingest import ProtocolError
@@ -119,16 +120,10 @@ def install(app, store, authenticate):
     @app.post('/admin/action',dependencies=[Depends(authenticate)])
     async def action(request: Request):
         try:
-            origin = request.headers.get('origin')
-            if origin and origin.rstrip('/') != 'https://'+request.headers.get('host',''):
-                raise StoreError('origin_forbidden')
+            check_origin(request)
             if request.headers.get('content-type','').split(';')[0] != 'application/x-www-form-urlencoded':
                 raise ProtocolError('Form required')
-            raw = bytearray()
-            async for chunk in request.stream():
-                raw.extend(chunk)
-                if len(raw)>16384:
-                    raise ProtocolError('Form too large')
+            raw = await read_body(request)
             values = urllib.parse.parse_qs(raw.decode('utf-8'),keep_blank_values=True,max_num_fields=12)
             if any(len(v)!=1 for v in values.values()):
                 raise ProtocolError('Duplicate fields')

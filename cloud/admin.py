@@ -10,18 +10,27 @@ from cloud.store import StoreError
 from w2f_protocol.ingest import ProtocolError
 
 
-async def body(request, keys, administrator=False):
-    if administrator:
-        origin = request.headers.get('origin')
-        if origin and origin.rstrip('/') != 'https://'+request.headers.get('host',''):
-            raise StoreError('origin_forbidden')
-    if request.headers.get('content-type','').split(';')[0] != 'application/json':
-        raise ProtocolError('JSON required')
+def check_origin(request):
+    origin = request.headers.get('origin')
+    if origin and origin.rstrip('/') != 'https://'+request.headers.get('host',''):
+        raise StoreError('origin_forbidden')
+
+
+async def read_body(request):
     raw = bytearray()
     async for chunk in request.stream():
         raw.extend(chunk)
         if len(raw)>16384:
             raise ProtocolError('Request too large')
+    return raw
+
+
+async def body(request, keys, administrator=False):
+    if administrator:
+        check_origin(request)
+    if request.headers.get('content-type','').split(';')[0] != 'application/json':
+        raise ProtocolError('JSON required')
+    raw = await read_body(request)
     try:
         value = json.loads(raw)
     except (ValueError,UnicodeError,RecursionError):

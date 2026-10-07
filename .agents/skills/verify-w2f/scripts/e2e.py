@@ -67,12 +67,26 @@ os.environ['W2F_E2E_GUARD_ACTIVE']='1'
     return guard
 
 
-def client(run, data, state, *args, ok=True, clock=None, receipt_file=None, extra_port=None):
+def client(run, data, state, *args, ok=True, clock=None, receipt_file=None, extra_port=None, cleanup_failure=False):
     ports = [['127.0.0.1', int(data['url'].rsplit(':',1)[1])]]
     if extra_port:
         ports.append(['127.0.0.1',extra_port])
     env = {**os.environ, **data['child_env'], 'W2F_E2E_NETWORK':json.dumps(ports)}
-    if clock is None:
+    if cleanup_failure:
+        # Inject one filesystem failure after durable enrollment. All business
+        # logic, the CLI, reader, TLS and PostgreSQL remain real.
+        script = '''from pathlib import Path
+unlink = Path.unlink
+def interrupted(path, *args, **kwargs):
+    if path.name == 'enrollment-pending.json':
+        raise OSError('Injected cleanup interruption')
+    return unlink(path, *args, **kwargs)
+Path.unlink = interrupted
+from client.__main__ import main
+raise SystemExit(main())
+'''
+        invocation = ['-c',script,'--state-dir',str(state),*args]
+    elif clock is None:
         invocation = ['-m', 'client', '--state-dir', str(state), *args]
     else:
         # Time is the only substituted dependency. Storage and HTTPS remain real.

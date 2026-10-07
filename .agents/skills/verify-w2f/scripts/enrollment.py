@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import ssl
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -61,6 +62,7 @@ def drive(run, data):
     runtime = run/'runtime'
     source = runtime/'enrollment-source.sqlite3'
     e2e.source.initialize(source)
+    e2e.source.inject(source,'接入前的历史不能自动导入')
     reader = runtime/'enrollment-reader'
     reader.write_text(f'#!{sys.executable}\nimport sys,json\nsys.path.insert(0,{str(Path(__file__).parent)!r})\nimport message_fixture as f\nwith f.connect({str(source)!r}) as db: result=f.read_page(db,sys.argv[1:])\nprint(json.dumps(result))\n')
     reader.chmod(0o700)
@@ -75,7 +77,28 @@ def drive(run, data):
     enrolled = e2e.client(run,data,client_state,*args)
     assert enrolled['enrolled'] and enrolled['configuration_status']=='awaiting_configuration'
     assert e2e.client(run,data,client_state,*args) == enrolled
-    assert len(admin(run,data,base+'/devices')[1]['devices']) == 2
+    assert e2e.client(run,data,client_state,'status')['streams']==[]
+    assert e2e.client(run,data,client_state,'pending')['events']==[]
+    # A local filesystem interruption leaves a durable success and its proof.
+    # The next actual CLI invocation must reconcile and erase both secrets.
+    _, interrupted_code=admin(run,data,base+'/codes',dict(request_id=str(uuid.uuid4())))
+    interrupted_file=runtime/'interrupted-code.json'
+    interrupted_file.write_text(json.dumps(dict(code=interrupted_code['code'])));interrupted_file.chmod(0o600)
+    interrupted_state=runtime/'interrupted-client'
+    interrupted_args=('enroll','--reader',str(reader),'--account','verify-interrupted-client',
+        '--probe-talker',e2e.source.TALKER,'--url',data['url'],
+        '--ca-file',str(runtime/'state/pki/ca.crt'),'--code-file',str(interrupted_file))
+    e2e.client(run,data,interrupted_state,*interrupted_args,cleanup_failure=True,ok=False)
+    saved=json.loads((interrupted_state/'enrollment-result.json').read_text())
+    assert (interrupted_state/'enrollment-pending.json').exists()
+    interrupted_file.unlink()
+    assert e2e.client(run,data,interrupted_state,*interrupted_args)==saved
+    assert not (interrupted_state/'enrollment-pending.json').exists()
+    assert not (interrupted_state/'enrollment-credentials.json').exists()
+    cases.append('local_success_interrupted_cleanup_recovered')
+    migration_check(run,data,reader,source)
+    cases.append('populated_m1_database_upgrade_and_old_reader_compatibility')
+    assert len(admin(run,data,base+'/devices')[1]['devices']) == 3
     _, lost_code = admin(run,data,base+'/codes',dict(request_id=str(uuid.uuid4())))
     lost_file = runtime/'lost-code.json'
     lost_file.write_text(json.dumps(dict(code=lost_code['code'])));lost_file.chmod(0o600)
@@ -94,7 +117,7 @@ def drive(run, data):
         assert not (lost_state/'enrollment-credentials.json').exists()
         assert e2e.client(run,data,lost_state,'pending')['events']==[]
     cases.append('lost_enrollment_response_recovered_without_second_post')
-    assert len(admin(run,data,base+'/devices')[1]['devices'])==3
+    assert len(admin(run,data,base+'/devices')[1]['devices'])==4
     before = admin(run,data,base+'/audit')[1]
     control.compose(run,data,'up','-d','--force-recreate','--wait','--wait-timeout','120','db','app')
     control.doctor(run)
@@ -226,6 +249,75 @@ def ingest_revocation(run,data):
     assert e2e.client(run,data,device['state'],'pending')['events']==pending
 
 
+def migration_check(run,data,reader,source):
+    """Execute the pinned old persistence API, then current migration on its data."""
+    state=run/'runtime/migration-client'
+    identity=e2e.client(run,data,state,'init','--reader',str(reader),'--account','verify-migration')
+    stream=e2e.client(run,data,state,'enable','--talker',e2e.source.TALKER)
+    e2e.source.inject(source,'旧数据库升级必须保留的消息 😀')
+    e2e.client(run,data,state,'collect')
+    events=e2e.client(run,data,state,'pending')['events']
+    assert len(events)==1
+    spec=dict(user_id=str(uuid.uuid4()),device_id=identity['device_id'],source_account='verify-migration',
+              bindings=[dict(id=str(uuid.uuid4()),stream_id=stream['id'],talker=e2e.source.TALKER)])
+    revision='61f3ad8cfec54a35508ff1830f937e9974a8e208'
+    old_source=subprocess.check_output(['git','show',revision+':cloud/store.py'],cwd=control.ROOT,text=True)
+    # A second database belongs to this fixture's private volume. Only the
+    # connection destination is redirected; both versions execute real SQL.
+    e2e.command(run,data,'exec','-T','db','createdb','-U','w2f','verify_enrollment_upgrade')
+    script='''import json,sys,types,uuid
+import psycopg
+from psycopg import sql
+from cloud.app import Settings
+from cloud.store import Store
+from cloud.enrollment import Enrollment
+value=json.load(sys.stdin)
+connect=psycopg.connect
+def dedicated(*args,**kwargs):
+    kwargs['dbname']='verify_enrollment_upgrade'
+    return connect(*args,**kwargs)
+psycopg.connect=dedicated
+legacy=types.ModuleType('m1_store')
+exec(compile(value['old_source'],'M1/cloud/store.py','exec'),legacy.__dict__)
+settings=Settings.from_env()
+old=legacy.Store(settings);old.migrate()
+credentials=old.provision(value['spec'])
+receipt=old.ingest(credentials['token'],dict(**{k:v for k,v in credentials.items() if k!='token'},events=value['events']))
+snapshots={}
+with old.connection() as db:
+    assert db.execute("SELECT to_regclass('public.w2f_admin_schema') AS name").fetchone()['name'] is None
+    for table in ('w2f_users','w2f_devices','w2f_bindings','w2f_messages','w2f_delivery_jobs','w2f_generation'):
+        rows=db.execute(sql.SQL('SELECT * FROM {}').format(sql.Identifier(table))).fetchall()
+        assert len(rows)==1
+        snapshots[table]=rows
+current=Store(settings);current.migrate();current.migrate()
+with current.connection() as db:
+    for table,rows in snapshots.items():
+        columns=sql.SQL(',').join(sql.Identifier(k) for k in rows[0])
+        assert db.execute(sql.SQL('SELECT {} FROM {}').format(columns,sql.Identifier(table))).fetchall()==rows
+    for table,version in (('w2f_schema',1),('w2f_delivery_schema',2),('w2f_admin_schema',1)):
+        assert db.execute(sql.SQL('SELECT version FROM {}').format(sql.Identifier(table))).fetchall()==[{'version':version}]
+assert current.session(credentials['token'])['generation']==receipt['generation']
+assert current.message(value['events'][0]['event_id'],credentials['token'])['message']==value['events'][0]['message']
+enrollment=Enrollment(current)
+device=enrollment.devices(value['spec']['user_id'])['devices'][0]
+assert device['client_version']=='legacy' and device['platform']=='unknown' and device['enabled']
+user_id=str(uuid.uuid4())
+enrollment.create_user(user_id,'升级后的接入','admin')
+code=enrollment.create_code(user_id,str(uuid.uuid4()),'admin')
+registered=enrollment.enroll(code['code'],str(uuid.uuid4()),'verify-after-upgrade',uuid.uuid4().hex+uuid.uuid4().hex,'0.4.0-dev.1','darwin')
+assert registered['configuration_status']=='awaiting_configuration'
+old.migrate()
+assert old.message(value['events'][0]['event_id'])['message']==value['events'][0]['message']
+print(json.dumps(dict(result='passed',tables_preserved=len(snapshots),events_preserved=1,core_version=1,delivery_version=2,admin_version=1)))
+'''
+    result=json.loads(e2e.command(run,data,'exec','-T','app','python','-c',script,
+        stdin=json.dumps(dict(old_source=old_source,spec=spec,events=events))))
+    control.save(run/'evidence/enrollment-migration.json',dict(**result,source_revision=revision,
+        source_sha256=control.hashlib.sha256(old_source.encode()).hexdigest(),
+        seam='real pinned/current persistence APIs; dedicated fixture PostgreSQL database'))
+
+
 def main():
     run = Path(control.launch())
     print(run,flush=True)
@@ -233,6 +325,8 @@ def main():
     result = dict(result='failed',mode='administrator-enrollment',release=data['release'])
     try:
         result.update(drive(run,data))
+        control.drive(run,'dashboard')
+        result['cases'].append('dashboard_capabilities_and_navigation')
     finally:
         control.save(run/'evidence/enrollment.json',result)
         result['cleanup'] = control.cleanup(run)['result']
