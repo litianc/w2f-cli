@@ -8,6 +8,11 @@ import time
 import uuid
 
 ROOT=Path('/fixture')
+CURRENT_CONFIGURATION=None
+
+
+def configuration():
+    return CURRENT_CONFIGURATION if CURRENT_CONFIGURATION is not None else json.loads((ROOT/'control.json').read_text())
 
 
 def connect():
@@ -28,6 +33,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
     def do_GET(self):
+        if self.path in {'/open-apis/bot/v3/info','/open-apis/im/v1/chats?page_size=1'}:
+            app=self.headers.get('Authorization','').removeprefix('Bearer fixture-token-')
+            control=configuration()
+            if app not in control['apps']:
+                self.reply(401,dict(code=99991671)); return
+            mode=control.get('app_modes',{}).get(app,'success')
+            if mode=='permission' and 'chats?' in self.path:
+                self.reply(400,dict(code=99991672,msg='untrusted error '+control['apps'][app])); return
+            if self.path=='/open-apis/bot/v3/info':
+                self.reply(200,dict(code=0,bot=dict(activate_status=1 if mode=='no_bot' else 2,
+                    app_name='测试机器人',open_id='ou_fixture'))); return
+            self.reply(200,dict(code=0,data=dict(items=[] if mode=='empty' else [dict(chat_id='oc_fixture',name='测试群')],has_more=False))); return
         prefix='/open-apis/im/v1/messages/'
         if self.path.startswith(prefix):
             app=self.headers.get('Authorization','').removeprefix('Bearer fixture-token-')
@@ -36,7 +53,7 @@ class Handler(BaseHTTPRequestHandler):
             if not row:
                 self.reply(404,dict(code=230001)); return
             request=json.loads(row['request'])
-            current=json.loads((ROOT/'control.json').read_text()).get('modes',{}).get(row['chat'])
+            current=configuration().get('modes',{}).get(row['chat'])
             chat=row['chat']+'_wrong' if current=='wrong_readback_target' else row['chat']
             self.reply(200,dict(code=0,data=dict(items=[dict(message_id=row['message_id'],chat_id=chat,
                 sender=dict(id=row['app'],id_type='app_id',sender_type='app'),msg_type='text',deleted=False,
@@ -44,9 +61,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.reply(200,dict(status='fixture'))
     def do_POST(self):
+        global CURRENT_CONFIGURATION
         body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if self.path=='/__fixture/configuration':
+            if not isinstance(body,dict) or not isinstance(body.get('apps'),dict) or any(
+                not isinstance(k,str) or not k.startswith('cli_verify_') or not isinstance(v,str) or not v.startswith('synthetic-')
+                for k,v in body['apps'].items()):
+                self.reply(400,dict(code=400)); return
+            CURRENT_CONFIGURATION=body
+            self.reply(200,dict(configured=True)); return
         if self.path=='/open-apis/auth/v3/tenant_access_token/internal':
-            allowed=json.loads((ROOT/'control.json').read_text())['apps']
+            allowed=configuration()['apps']
+            with connect() as db:
+                db.execute('INSERT INTO auth_attempts(app,accepted) VALUES(?,?)',
+                    (body.get('app_id'),int(allowed.get(body.get('app_id'))==body.get('app_secret'))))
             if allowed.get(body.get('app_id')) != body.get('app_secret'):
                 self.reply(400,dict(code=10003)); return
             self.reply(200,dict(code=0,tenant_access_token='fixture-token-'+body['app_id'],expire=7200)); return
@@ -59,7 +87,7 @@ class Handler(BaseHTTPRequestHandler):
         assert set(content)=={'text'} and isinstance(content['text'],str)
         assert str(uuid.UUID(body['uuid']))==body['uuid']
         chat=body['receive_id']
-        control=json.loads((ROOT/'control.json').read_text())
+        control=configuration()
         mode=control.get('modes',{}).get(chat,'success')
         with connect() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -101,6 +129,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__=='__main__':
     with connect() as db:
         db.executescript('''CREATE TABLE IF NOT EXISTS attempts(id INTEGER PRIMARY KEY,app TEXT,chat TEXT,request TEXT,mode TEXT);
+            CREATE TABLE IF NOT EXISTS auth_attempts(id INTEGER PRIMARY KEY,app TEXT,accepted INTEGER);
             CREATE TABLE IF NOT EXISTS receipts(app TEXT,request_id TEXT,chat TEXT,request TEXT,message_id TEXT,
             UNIQUE(app,request_id));''')
     ThreadingHTTPServer(('0.0.0.0',8080),Handler).serve_forever()

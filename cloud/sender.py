@@ -12,6 +12,7 @@ from cloud.app import Settings
 from cloud.delivery import Delivery
 from cloud.feishu import Feishu
 from cloud.store import Store, StoreError
+from cloud.applications import Applications
 
 HEARTBEAT=Path('/tmp/w2f-sender-health.json')
 
@@ -22,7 +23,8 @@ def settings():
 
 def transport():
     return Feishu(os.environ['W2F_CLOUD_ENVIRONMENT'],os.environ['W2F_FEISHU_CREDENTIALS_FILE'],
-                  os.environ.get('W2F_FEISHU_BASE_URL','https://open.feishu.cn'))
+                  os.environ.get('W2F_FEISHU_BASE_URL','https://open.feishu.cn'),
+                  credentials_provider=Applications(Store(settings())).credential)
 
 
 def pulse(status='ready'):

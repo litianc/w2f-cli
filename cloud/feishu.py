@@ -21,20 +21,23 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Feishu:
-    def __init__(self, environment, credentials_file, base_url='https://open.feishu.cn', clock=time.time):
+    def __init__(self, environment, credentials_file, base_url='https://open.feishu.cn', clock=time.time, credentials_provider=None):
         if base_url != 'https://open.feishu.cn' and not (environment == 'v040-ci' and base_url == 'http://feishu-mock:8080'):
             raise ValueError('Only official Feishu or the isolated CI fixture is supported')
         self.credentials_file = Path(credentials_file)
         self.base_url, self.clock = base_url, clock
         self.mock = base_url.startswith('http:')
         self.cache = {}
+        self.credentials_provider = credentials_provider
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
             urllib.request.HTTPSHandler(context=ssl.create_default_context()))
 
     def token(self, app_id, user_id):
         try:
-            entries = json.loads(self.credentials_file.read_text(encoding='utf-8'))
-            entry = entries[app_id]
+            entry = self.credentials_provider(app_id,user_id) if self.credentials_provider else None
+            if entry is None:
+                entries = json.loads(self.credentials_file.read_text(encoding='utf-8'))
+                entry = entries[app_id]
             secret = entry['app_secret']
             if str(entry['user_id']) != str(user_id) or not isinstance(secret,str) or len(secret) < 12:
                 raise ValueError()
@@ -48,13 +51,47 @@ class Feishu:
             return cached[0]
         status, body, headers = self._request('/open-apis/auth/v3/tenant_access_token/internal',
                                             dict(app_id=app_id,app_secret=secret), send=False)
-        if status != 200 or body.get('code') != 0:
+        if status != 200 or type(body.get('code')) is not int or body['code'] != 0:
             raise DeliveryError('app_auth_rejected','retry' if status >= 500 or status == 429 else 'failed')
         token, expire = body.get('tenant_access_token'), body.get('expire')
         if not isinstance(token,str) or not token or type(expire) is not int or expire <= 0:
             raise DeliveryError('invalid_auth_response')
         self.cache[(app_id,secret)] = (token,self.clock()+max(0,expire-60))
         return token
+
+    def probe(self, token):
+        """Two bounded read-only probes; never imply target sending authorization."""
+        def read(path):
+            try:
+                status,body,_=self._request(path,None,token,send=False)
+                code=body.get('code')
+                if status==200 and type(code) is int and code==0:
+                    return 'passed',body
+                if type(code) is int and code in {99991672,99991676,99991679}:
+                    return 'permission_denied',{}
+                if code==232025:
+                    return 'not_enabled',{}
+                return ('unavailable' if status>=500 or status==429 else 'rejected'),{}
+            except DeliveryError:
+                return 'unavailable',{}
+        bot,body=read('/open-apis/bot/v3/info')
+        if bot=='passed':
+            info=body.get('bot')
+            if not isinstance(info,dict) or type(info.get('activate_status')) is not int:
+                bot='invalid_response'
+            elif info['activate_status']!=2:
+                bot='not_enabled'
+        chats='not_checked'
+        if bot=='passed':
+            chats,body=read('/open-apis/im/v1/chats?page_size=1')
+            if chats=='passed':
+                data=body.get('data')
+                if (not isinstance(data,dict) or not isinstance(data.get('items'),list)
+                        or len(data['items'])>1 or type(data.get('has_more')) is not bool):
+                    chats='invalid_response'
+                elif not data['items']:
+                    chats='invalid_response' if data['has_more'] else 'empty'
+        return dict(bot=bot,chat_list=chats)
 
     def _request(self, path, payload, token=None, send=True):
         headers={'Content-Type':'application/json; charset=utf-8'}

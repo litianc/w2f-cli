@@ -82,6 +82,8 @@ class Store:
                 raise StoreError('delivery_schema_version',503)
             from cloud.enrollment import migrate
             migrate(db)
+            from cloud.applications import migrate as migrate_applications
+            migrate_applications(db)
 
     def provision(self, spec):
         if not isinstance(spec, dict) or set(spec) != {'user_id', 'device_id', 'source_account', 'bindings'}:

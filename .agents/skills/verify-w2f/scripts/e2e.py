@@ -47,6 +47,14 @@ def command(run, data, *args, stdin=None):
     return result.stdout
 
 
+def configure_feishu(run, data, value):
+    """Acknowledge fixture configuration in its process, across Docker Desktop's file cache."""
+    assert data['delivery_fixture']
+    control.save(run/'runtime/feishu/control.json',value)
+    code='import sys,urllib.request,json; r=urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8080/__fixture/configuration",data=sys.stdin.buffer.read(),headers={"Content-Type":"application/json"}),timeout=5); assert json.load(r)=={"configured":True}'
+    command(run,data,'exec','-T','feishu-mock','python','-c',code,stdin=json.dumps(value))
+
+
 def prepare_guard(run, data):
     data['child_env'] = child_env(run / 'runtime')
     guard = run / 'runtime/bootstrap'

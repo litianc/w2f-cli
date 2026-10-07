@@ -153,6 +153,23 @@ class ReleaseManager:
         metadata = json.loads(self.run(['docker','image','inspect',image]).stdout)[0]
         return metadata['Config'].get('Labels',{}).get('w2f.delivery') == '2'
 
+    def ensure_application_compatibility(self, image: str):
+        metadata = json.loads(self.run(['docker','image','inspect',image]).stdout)[0]
+        if metadata['Config'].get('Labels',{}).get('w2f.applications') == '1':
+            return
+        # Old senders ignore managed app ownership, disable and removal. Never
+        # select one once an application exists, even if its Secret is removed.
+        if not self.compose('ps','--status','running','-q','db').stdout.strip():
+            self.compose('up','-d','--wait','--wait-timeout',str(self.wait_seconds),'db')
+        def query(sql):
+            return self.compose('exec','-T','db','psql','-U','w2f','-d','w2f',
+                                '-v','ON_ERROR_STOP=1','-Atc',sql).stdout.strip()
+        exists=query("SELECT to_regclass('public.w2f_applications') IS NOT NULL")
+        if exists not in {b't',b'f'}:
+            raise RuntimeError('Cannot verify application compatibility')
+        if exists == b't' and query('SELECT EXISTS(SELECT 1 FROM w2f_applications)') != b'f':
+            raise ValueError('Managed applications require an application-aware release')
+
     def up(self):
         # Drain the old role before replacing any image or database container.
         self.compose("stop", "sender")
@@ -161,6 +178,7 @@ class ReleaseManager:
 
     def activate(self, image: str):
         candidate = self.describe_image(image)
+        self.ensure_application_compatibility(candidate['id'])
         history_file = self.state / "releases.json"
         history = json.loads(history_file.read_text()) if history_file.exists() else {}
         previous = history.get("current")
@@ -176,9 +194,16 @@ class ReleaseManager:
             atomic_write(history_file, json.dumps({"current": candidate, "previous": previous}) + "\n")
         except Exception:
             if previous:
-                self.select_image(previous["id"])
-                self.up()
-                self.verify(previous["revision"], previous["id"])
+                try:
+                    # The candidate may have introduced managed credentials
+                    # before failing; check again before automatic fallback.
+                    self.ensure_application_compatibility(previous['id'])
+                    self.select_image(previous["id"])
+                    self.up()
+                    self.verify(previous["revision"], previous["id"])
+                except Exception:
+                    self.compose('stop','gateway','app','sender')
+                    raise RuntimeError('Release and safe recovery failed; service roles stopped, data retained') from None
             else:
                 # Keep volumes and database for diagnosis; a failed first release is never live.
                 self.compose("stop", "gateway", "app", "sender")

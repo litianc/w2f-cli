@@ -42,6 +42,8 @@ jobs:
         run: python -m unittest discover -s .agents/skills/verify-w2f/scripts -p 'test_*.py' -v
       - name: Administrator enrollment, concurrent consumption and browser forms
         run: python .agents/skills/verify-w2f/scripts/enrollment.py
+      - name: Managed Feishu credentials, administrator forms and sender lifecycle
+        run: python .agents/skills/verify-w2f/scripts/apps.py
       - name: Client HTTPS intake, durable receipts and recovery
         run: python .agents/skills/verify-w2f/scripts/e2e.py
       - name: Ordered cloud delivery and Feishu fault recovery

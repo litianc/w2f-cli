@@ -6,6 +6,7 @@ from fastapi.encoders import jsonable_encoder
 from starlette.concurrency import run_in_threadpool
 
 from cloud.enrollment import Enrollment
+from cloud.applications import Applications
 from cloud.store import StoreError
 from w2f_protocol.ingest import ProtocolError
 
@@ -42,6 +43,39 @@ async def body(request, keys, administrator=False):
 
 def install(app, store, authenticate):
     enrollment = Enrollment(store)
+    applications = Applications(store)
+
+    @app.get('/api/admin/users/{user_id}/apps',dependencies=[Depends(authenticate)])
+    def apps(user_id: str, after: str | None = None, limit: int = 50):
+        return jsonable_encoder(applications.list(user_id,after,limit))
+
+    @app.post('/api/admin/users/{user_id}/apps',dependencies=[Depends(authenticate)])
+    async def create_app(user_id: str, request: Request):
+        value=await body(request,('request_id','app_id','app_secret','display_name'),True)
+        return jsonable_encoder(await run_in_threadpool(applications.create,user_id,**value,actor=store.settings.admin_user))
+
+    @app.get('/api/admin/users/{user_id}/apps/{application_id}',dependencies=[Depends(authenticate)])
+    def application(user_id: str, application_id: str):
+        return jsonable_encoder(applications.get(user_id,application_id))
+
+    @app.post('/api/admin/users/{user_id}/apps/{application_id}/check',dependencies=[Depends(authenticate)])
+    async def check_app(user_id: str, application_id: str, request: Request):
+        await body(request,(),True)
+        return jsonable_encoder(await run_in_threadpool(applications.check,user_id,application_id,actor=store.settings.admin_user))
+
+    @app.post('/api/admin/users/{user_id}/apps/{application_id}/credentials',dependencies=[Depends(authenticate)])
+    async def update_app(user_id: str, application_id: str, request: Request):
+        value=await body(request,('expected_revision','app_secret','display_name'),True)
+        return jsonable_encoder(await run_in_threadpool(applications.update,user_id,application_id,**value,actor=store.settings.admin_user))
+
+    @app.post('/api/admin/users/{user_id}/apps/{application_id}/state',dependencies=[Depends(authenticate)])
+    async def app_state(user_id: str, application_id: str, request: Request):
+        value=await body(request,('action','expected_revision','reason'),True)
+        return jsonable_encoder(await run_in_threadpool(applications.state,user_id,application_id,**value,actor=store.settings.admin_user))
+
+    @app.get('/api/admin/users/{user_id}/apps/{application_id}/bindings',dependencies=[Depends(authenticate)])
+    def app_bindings(user_id: str, application_id: str, after: str | None = None, limit: int = 50):
+        return jsonable_encoder(applications.bindings(user_id,application_id,after,limit))
 
     @app.get('/api/admin/users',dependencies=[Depends(authenticate)])
     def users(after: str | None = None, limit: int = 50):

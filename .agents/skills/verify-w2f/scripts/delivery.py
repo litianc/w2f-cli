@@ -44,14 +44,16 @@ def credentials(run,devices):
     path.chmod(0o600)
     path.write_text(json.dumps(entries))
     path.chmod(0o444)
-    control.save(run/'runtime/feishu/control.json',dict(apps={k:v['app_secret'] for k,v in entries.items()},modes={}))
+    _,data=control.owned(run)
+    e2e.configure_feishu(run,data,dict(apps={k:v['app_secret'] for k,v in entries.items()},modes={}))
 
 
 def mode(run,chat,value):
     path=run/'runtime/feishu/control.json'
     data=json.loads(path.read_text())
     data['modes'][chat]=value
-    control.save(path,data)
+    _,run_data=control.owned(run)
+    e2e.configure_feishu(run,run_data,data)
 
 
 def collect(run,data,device,texts):

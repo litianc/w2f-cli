@@ -50,6 +50,10 @@ class Delivery:
             b=db.execute('SELECT * FROM w2f_bindings WHERE id=%s',(binding,)).fetchone()
             if not b:
                 raise StoreError('not_found',404)
+            managed=db.execute('''SELECT a.enabled,a.removed,(a.user_id=d.user_id) AS owned
+                FROM w2f_applications a JOIN w2f_devices d ON d.id=%s WHERE a.app_id=%s''',(b['device_id'],app_id)).fetchone()
+            if managed and (not managed['enabled'] or managed['removed'] or not managed['owned']):
+                raise StoreError('application_unavailable')
             if b['target_app_id'] and (b['target_app_id'],b['target_chat_id']) != (app_id,chat_id):
                 raise StoreError('target_immutable',409)
             db.execute('UPDATE w2f_bindings SET target_app_id=%s,target_chat_id=%s WHERE id=%s',(app_id,chat_id,binding))
@@ -76,8 +80,10 @@ class Delivery:
         return self.status(binding)
 
     def _binding(self,db,binding):
-        return db.execute('''SELECT b.*,d.user_id,(b.enabled AND d.enabled AND u.enabled) AS active
+        return db.execute('''SELECT b.*,d.user_id,(b.enabled AND d.enabled AND u.enabled AND
+            (a.id IS NULL OR (a.enabled AND NOT a.removed AND a.user_id=d.user_id))) AS active
             FROM w2f_bindings b JOIN w2f_devices d ON d.id=b.device_id JOIN w2f_users u ON u.id=d.user_id
+            LEFT JOIN w2f_applications a ON a.app_id=b.target_app_id
             WHERE b.id=%s''',(binding,)).fetchone()
 
     def status(self,binding):
@@ -201,6 +207,13 @@ class Delivery:
                 locked=db.execute('SELECT pg_try_advisory_lock(%s) AS locked',(binding_lock(binding),)).fetchone()['locked']
                 if not locked:
                     continue
+                from cloud.applications import application_lock
+                current=self._binding(db,binding)
+                if current and current['target_app_id']:
+                    app_locked=db.execute('SELECT pg_try_advisory_lock(%s) AS locked',
+                        (application_lock(current['target_app_id']),)).fetchone()['locked']
+                    if not app_locked:
+                        continue
                 prepared=self._prepare(db,binding)
                 if prepared:
                     results.append(dict(binding_id=str(binding),outcome=self._attempt(db,*prepared,stopping)))

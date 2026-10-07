@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import gzip
 import json
 import os
@@ -69,7 +70,7 @@ def main():
         legacy_dir.mkdir()
         for name in ('app.py','__init__.py'):
             (legacy_dir / name).write_bytes(subprocess.check_output(['git','show',legacy_revision+':cloud/'+name],cwd=ROOT))
-        (legacy_dir / 'Dockerfile').write_text(f'FROM {image}\nUSER root\nRUN rm /app/cloud/sender.py\nCOPY *.py /app/cloud/\nUSER 1040:1040\nENV W2F_RELEASE={legacy_revision}\nLABEL org.opencontainers.image.revision={legacy_revision} w2f.delivery=""\nCMD ["python", "-m", "uvicorn", "cloud.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8080"]\n')
+        (legacy_dir / 'Dockerfile').write_text(f'FROM {image}\nUSER root\nRUN rm /app/cloud/sender.py\nCOPY *.py /app/cloud/\nUSER 1040:1040\nENV W2F_RELEASE={legacy_revision}\nLABEL org.opencontainers.image.revision={legacy_revision} w2f.delivery="" w2f.applications=""\nCMD ["python", "-m", "uvicorn", "cloud.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8080"]\n')
         command('docker','build','--platform','linux/amd64','-t',legacy_image,str(legacy_dir))
         try:
             print('Starting actual legacy binary with three roles',flush=True)
@@ -150,7 +151,47 @@ def main():
             command(sys.executable,'-c',entry_runner,str(entrypoint),str(root))
             assert not manager.compose('ps','-q','sender').stdout.strip()
             assert manager.compose('exec','-T','db','psql','-U','w2f','-d','w2f','-Atc','SELECT value FROM deployment_probe').stdout.strip()==b'persisted'
+            print('Rejecting unsafe fallback after the first managed application is saved',flush=True)
+            real_verify=manager.verify
+            managed_user=str(uuid.uuid4())
+            managed_application=str(uuid.uuid4())
+            def create_managed_app_then_fail(revision, image_id=None):
+                real_verify(revision,image_id)
+                assert revision==args.revision
+                password=(root/'state/secrets/admin_password').read_text().strip()
+                authorization='Basic '+base64.b64encode(('admin:'+password).encode()).decode()
+                def post(route,value):
+                    request=urllib.request.Request(url+route,data=json.dumps(value).encode(),
+                        headers={'Authorization':authorization,'Content-Type':'application/json'})
+                    with opener.open(request,timeout=10) as response:
+                        return json.load(response)
+                post('/api/admin/users',dict(request_id=managed_user,display_name='rollback fixture'))
+                route='/api/admin/users/'+managed_user+'/apps'
+                saved=post(route,dict(request_id=managed_application,app_id='cli_rollback_fixture',
+                    app_secret='synthetic-'+uuid.uuid4().hex,display_name='managed rollback fixture'))
+                post(route+'/'+managed_application+'/state',dict(action='disable',
+                    expected_revision=saved['revision'],reason='rollback fixture'))
+                raise RuntimeError('Injected failure after application configuration')
+            try:
+                with patch.object(manager,'verify',side_effect=create_managed_app_then_fail):
+                    manager.activate(image)
+                raise AssertionError('An application-unaware fallback was accepted')
+            except RuntimeError as exc:
+                assert 'service roles stopped' in str(exc)
+            assert not manager.compose('ps','--status','running','-q','app','gateway','sender').stdout.strip()
+            assert manager.compose('exec','-T','db','psql','-U','w2f','-d','w2f','-Atc',
+                'SELECT count(*) FROM w2f_applications WHERE NOT enabled').stdout.strip()==b'1'
             manager.activate(image)
+            manager.verify(args.revision)
+            before_history=(root/'state/releases.json').read_bytes()
+            before_config=manager.env_file.read_bytes()
+            try:
+                manager.activate(legacy_image)
+                raise AssertionError('Downgrade ignored managed application state')
+            except ValueError as exc:
+                assert 'application-aware' in str(exc)
+            assert manager.env_file.read_bytes()==before_config
+            assert (root/'state/releases.json').read_bytes()==before_history
             manager.verify(args.revision)
             print("TLS/authentication/isolation/persistence passed; testing failed release", flush=True)
             original = manager.describe_image(image)

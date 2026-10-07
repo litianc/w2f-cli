@@ -31,7 +31,7 @@ button{{padding:8px 16px;cursor:pointer}}table{{border-collapse:collapse;width:1
 th,td{{padding:10px;text-align:left;border-bottom:1px solid #e5eaf0;vertical-align:top;overflow-wrap:anywhere}}
 small{{color:#536571}}.mono{{font-family:monospace;overflow-wrap:anywhere}}.danger{{color:#a52a2a}}
 </style><main><small>W2F · v0.4.0 云端原型</small><nav aria-label="管理导航">
-<a href="/">运行概览</a><a href="/admin/users">试用者与设备</a></nav>
+<a href="/">运行概览</a><a href="/admin/users">试用者与设备</a><a href="/admin/apps">飞书应用</a></nav>
 <h1>{esc(title)}</h1>{content}</main></html>'''
 
 
@@ -39,8 +39,8 @@ def hidden(name, value):
     return f'<input type="hidden" name="{esc(name)}" value="{esc(value)}">'
 
 
-def form(csrf, action, fields, content):
-    return '<form method="post" action="/admin/action">'+hidden('csrf',csrf)+hidden('action',action)+\
+def form(csrf, action, fields, content, target='/admin/action'):
+    return f'<form method="post" action="{esc(target)}">'+hidden('csrf',csrf)+hidden('action',action)+\
         ''.join(hidden(k,v) for k,v in fields.items())+content+'</form>'
 
 
@@ -52,10 +52,28 @@ def next_link(path, cursor):
     return f'<p><a href="{esc(path)}?after={esc(cursor)}">下一页</a></p>' if cursor is not None else ''
 
 
+def csrf_token(settings):
+    return hmac.new(settings.admin_password.encode(),b'w2f-v040-admin-forms',hashlib.sha256).hexdigest()
+
+
+async def read_form(request, csrf):
+    check_origin(request)
+    if request.headers.get('content-type','').split(';')[0]!='application/x-www-form-urlencoded':
+        raise ProtocolError('Form required')
+    raw=await read_body(request)
+    values=urllib.parse.parse_qs(raw.decode('utf-8'),keep_blank_values=True,max_num_fields=12)
+    if any(len(v)!=1 for v in values.values()):
+        raise ProtocolError('Duplicate fields')
+    value={k:v[0] for k,v in values.items()}
+    if not secrets.compare_digest(value.pop('csrf','').encode(),csrf.encode()):
+        raise StoreError('form_expired')
+    return value
+
+
 def install(app, store, authenticate):
     service = Enrollment(store)
     actor = store.settings.admin_user
-    csrf = hmac.new(store.settings.admin_password.encode(),b'w2f-v040-admin-forms',hashlib.sha256).hexdigest()
+    csrf = csrf_token(store.settings)
 
     @app.get('/admin/users',response_class=HTMLResponse,dependencies=[Depends(authenticate)])
     def users(after: str | None = None):
@@ -76,6 +94,7 @@ def install(app, store, authenticate):
         history = service.history(user_id,audit_after)
         content = f'<section><h2>{esc(u["display_name"] or u["id"])}</h2><p class="mono">用户标识：{esc(user_id)}</p>'
         content += f'<p>接入授权：{"可接入" if u["enabled"] else "已停用"}</p>'
+        content += f'<p><a href="/admin/users/{esc(user_id)}/apps">管理飞书应用</a></p>'
         if u['enabled']:
             content += form(csrf,'disable_user',dict(user_id=user_id),reason('停用试用者原因')+
                             '<button class="danger">停用试用者</button>')
@@ -120,16 +139,7 @@ def install(app, store, authenticate):
     @app.post('/admin/action',dependencies=[Depends(authenticate)])
     async def action(request: Request):
         try:
-            check_origin(request)
-            if request.headers.get('content-type','').split(';')[0] != 'application/x-www-form-urlencoded':
-                raise ProtocolError('Form required')
-            raw = await read_body(request)
-            values = urllib.parse.parse_qs(raw.decode('utf-8'),keep_blank_values=True,max_num_fields=12)
-            if any(len(v)!=1 for v in values.values()):
-                raise ProtocolError('Duplicate fields')
-            value = {k:v[0] for k,v in values.items()}
-            if not secrets.compare_digest(value.pop('csrf',''),csrf):
-                raise StoreError('form_expired')
+            value = await read_form(request,csrf)
             operation = value.pop('action','')
             if operation == 'create_user' and set(value)=={'request_id','display_name'}:
                 result = await run_in_threadpool(service.create_user,**value,actor=actor)

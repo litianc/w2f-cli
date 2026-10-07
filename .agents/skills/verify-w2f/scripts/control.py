@@ -16,6 +16,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -28,7 +29,17 @@ from cloud.runtime import initialize
 
 
 def save(path, value):
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+    path=Path(path)
+    descriptor,name=tempfile.mkstemp(prefix='.'+path.name+'.',dir=path.parent)
+    temporary=Path(name)
+    try:
+        with os.fdopen(descriptor,'w',encoding='utf-8') as stream:
+            stream.write(json.dumps(value,ensure_ascii=False,indent=2)+'\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def output(*args):
@@ -39,7 +50,7 @@ def fingerprint():
     names = ("cloud/app.py", "cloud/__init__.py", "cloud/Dockerfile", "cloud/runtime.py",
              "cloud/constraints.txt", "requirements-cloud.txt", "deploy/v040/compose.yaml",
              "deploy/v040/Caddyfile", ".agents/skills/verify-w2f/scripts/control.py")
-    names = sorted(set(names) | {str(p.relative_to(ROOT)) for folder in ('cloud', 'client', 'w2f_protocol') for p in (ROOT / folder).glob('*.py')} | {'.dockerignore', 'qa/isolation.py', '.agents/skills/verify-w2f/scripts/e2e.py', '.agents/skills/verify-w2f/scripts/delivery.py', '.agents/skills/verify-w2f/scripts/feishu_fixture.py', '.agents/skills/verify-w2f/scripts/message_fixture.py', '.agents/skills/verify-w2f/scripts/enrollment.py'})
+    names = sorted(set(names) | {str(p.relative_to(ROOT)) for folder in ('cloud', 'client', 'w2f_protocol') for p in (ROOT / folder).glob('*.py')} | {'.dockerignore', 'qa/isolation.py', '.agents/skills/verify-w2f/scripts/e2e.py', '.agents/skills/verify-w2f/scripts/delivery.py', '.agents/skills/verify-w2f/scripts/feishu_fixture.py', '.agents/skills/verify-w2f/scripts/message_fixture.py', '.agents/skills/verify-w2f/scripts/enrollment.py', '.agents/skills/verify-w2f/scripts/apps.py'})
     return {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in names}
 
 
@@ -111,6 +122,7 @@ def launch(delivery=False):
                 'read_only':True,'tmpfs':['/tmp'],'cap_drop':['ALL'],
                 'mem_limit':'128m','cpus':0.5,'pids_limit':100}
             config['services']['sender']['environment']['W2F_FEISHU_BASE_URL']='http://feishu-mock:8080'
+            config['services']['app']['environment']['W2F_FEISHU_BASE_URL']='http://feishu-mock:8080'
         data['expected_services']=sorted(config['services'])
         (runtime / "compose.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
         shutil.copyfile(ROOT / "deploy/v040/Caddyfile", runtime / "Caddyfile")
@@ -257,6 +269,7 @@ def drive(path, feature):
                 assert "用户与设备可通过后台接入" in text
                 assert "默认暂停投递" in text
                 assert page.get_by_role("link",name="试用者与设备",exact=True).get_attribute("href")=="/admin/users"
+                assert page.get_by_role("link",name="飞书应用",exact=True).get_attribute("href")=="/admin/apps"
                 assert not unexpected, "Unexpected browser network destination"
                 for name in ("admin_password", "database_password"):
                     assert (state / "secrets" / name).read_text().strip() not in text

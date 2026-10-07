@@ -8,13 +8,14 @@ description: Verify W2F cloud management, HTTPS authentication, and runtime isol
 Run from the **v0.4.0 development checkout**, never main. Read [features/README.md](features/README.md), then choose the relevant path:
 
 - Explicitly authorized real server/Feishu or Mac input: follow [Live text verification](features/live-text.md); its private evidence and recipient verification are separate from CI. Use [Lark CLI recipient readback](features/recipient-readback.md) to automatically confirm text accessibility as the receiving user.
+- Administrator Feishu application setup, permission preflight, credential rotation and enable/disable/remove: follow [Feishu applications](features/feishu-apps.md).
 - Cloud sending, persisted parts and failure recovery: follow [Cloud delivery](features/cloud-delivery.md), with a private simulated Feishu endpoint.
 - Client upload, tenant isolation, cloud archive and receipt recovery: follow [Text cloud intake](features/text-cloud-e2e.md). This runs the actual client and Postgres with a synthetic reader; it does not send Feishu messages.
 - Cloud management at `/` and `/api/status`: follow the container/browser recipe below.
 - Mock a WeChat message, test collection processing or replay: follow [Synthetic source messages](features/synthetic-messages.md). Its `messages.py collect` drives the new client's local queue; `drive` exercises the legacy Worker with a synthetic Feishu CLI. Both need no Docker, browser or real account.
 - Legacy `agents.manage` UI controls: use the separate browser harness in the feature map.
 
-The cloud exposes deployment status, administrator Basic authentication, user/device enrollment forms and APIs, device-authenticated text intake and message queries. Restricted operator commands configure bindings and delivery. The client persists receipts and retains confirmed copies for seven days. The independent cloud sender supports text delivery; its default verification uses a simulated Feishu HTTP service. Real text reception uses the live recipe and exact recipient-user Lark CLI readback; historical manual confirmation remains valid. Application secrets, groups, archive browsing and installed service management remain later slices.
+The cloud exposes deployment status, administrator Basic authentication, user/device enrollment forms and APIs, device-authenticated text intake and message queries. Restricted operator commands configure bindings and delivery. The client persists receipts and retains confirmed copies for seven days. The independent cloud sender supports text delivery; its default verification uses a simulated Feishu HTTP service. Real text reception uses the live recipe and exact recipient-user Lark CLI readback; historical manual confirmation remains valid. Administrator-managed application secrets and capability checks have their own UI/API/sender proof. Groups, archive browsing and installed service management remain later slices.
 
 ## Launch
 
@@ -64,6 +65,7 @@ This observes live container ownership, image identity, unpublished DB/API ports
 - Authentication **plus the real Chromium management page**: `control.py drive "$W2F_VERIFY_RUN" --feature dashboard`.
 - Lifecycle and the existing single-machine UI have their own recipes in the feature map. Select the recipe matching the change; one dashboard screenshot is not coverage of every mapped entry point.
 - Administrator onboarding and device registration: `.venv-cloud/bin/python .agents/skills/verify-w2f/scripts/enrollment.py`. This launches and cleans its own stack; read [its feature recipe](features/enrollment.md) for browser, concurrency, revocation and lost-response proof.
+- Administrator Feishu application management: `.venv-cloud/bin/python .agents/skills/verify-w2f/scripts/apps.py`; its owned fixture uses acknowledged private HTTP configuration and captures actual browser, API, sender and binding-impact proof. Read [its feature recipe](features/feishu-apps.md).
 
 The HTTP driver checks both `/health/live` and `/health/ready`, then exercises anonymous, wrong-password and successful requests at both `/` and `/api/status`. The browser opens `/` with the fixture's Basic-auth credentials and requires title `W2F 云端管理`, heading `云端管理`, heading `服务已就绪`, environment `v040-ci`, the exact build prefix, and the current capability notice. Browser context credentials exercise HTTP Basic authentication; the native operating-system password dialog is not automated.
 
