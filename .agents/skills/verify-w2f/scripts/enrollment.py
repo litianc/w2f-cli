@@ -324,8 +324,9 @@ def main():
     _,data = control.owned(run)
     result = dict(result='failed',mode='administrator-enrollment',release=data['release'])
     try:
-        result.update(drive(run,data))
+        observed=drive(run,data)
         control.drive(run,'dashboard')
+        result.update(observed)
         result['cases'].append('dashboard_capabilities_and_navigation')
     finally:
         control.save(run/'evidence/enrollment.json',result)
