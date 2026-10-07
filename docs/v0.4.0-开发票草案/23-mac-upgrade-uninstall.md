@@ -1,6 +1,6 @@
 # Mac 手动升级、兼容回退与保留数据卸载
 
-状态：草案，尚未发布。确认拆分后发布为规格子票并标记 ready-for-agent；有阻塞的票只在前置完成后开工。
+状态：已确认并发布，[GitHub #73](https://github.com/litianc/w2f-cli/issues/73)。ready-for-agent；按未关闭前置决定开工顺序。
 
 ## Parent
 

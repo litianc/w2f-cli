@@ -1,6 +1,6 @@
-# v0.4.0 开发票拆分草案
+# v0.4.0 开发票
 
-日期：2026-10-07。状态：27 张完整票稿已备齐，等待用户确认粒度和依赖，尚未发布 GitHub。父规格：[v0.4.0 云端服务原型实施规格](https://github.com/litianc/w2f-cli/issues/48)。
+日期：2026-10-07。状态：用户以 /implement 确认沿用现有拆分并开工。27 张票已发布为 #51–#77，47 条依赖已建立为 GitHub 原生关系；父规格和原决策票的标题、正文及状态保持原样。父规格：[v0.4.0 云端服务原型实施规格](https://github.com/litianc/w2f-cli/issues/48)。
 
 每张票都交付一条可演示/核验的产品路径，包含必要持久模型、API、用户入口和测试；不按数据库/API/UI 横向拆层。M1–M4 和部署已有交付作为复用基础，不重复创建开发票。当前无必须单列的宽泛机械重构；设备/旧绑定历史兼容分别随接入与绑定切片完成，媒体协议扩展随第一条图片链路完成，保持文本旧链路回归。
 
@@ -124,3 +124,35 @@
 ## 确认后发布方式
 
 按依赖顺序创建规格子票，使用 GitHub 原生 sub-issue 和 blocked-by 关系；应用 ready-for-agent 标签。依赖记录指向实际 Issue，已有决策票继续复用。不会关闭或改写父规格、需求地图或既有决策票。
+
+## GitHub 对照
+
+- 01 [后台开户与一次性设备接入](https://github.com/litianc/w2f-cli/issues/51)
+- 02 [云端飞书应用配置与权限检查](https://github.com/litianc/w2f-cli/issues/52)
+- 03 [选择已有群并完成后台文本绑定闭环](https://github.com/litianc/w2f-cli/issues/53)
+- 04 [Mac 固定版本安装、预检与首次接入](https://github.com/litianc/w2f-cli/issues/54)
+- 05 [Mac 单实例常驻、自启与安全停止](https://github.com/litianc/w2f-cli/issues/55)
+- 06 [远程采集与投递控制及设备执行确认](https://github.com/litianc/w2f-cli/issues/56)
+- 07 [运行总览、容量状态与脱敏诊断](https://github.com/litianc/w2f-cli/issues/57)
+- 08 [后台手动建群与创建结果核对](https://github.com/litianc/w2f-cli/issues/58)
+- 09 [按用户、群和时间浏览文本存档](https://github.com/litianc/w2f-cli/issues/59)
+- 10 [未知投递回执人工核对与受控重试](https://github.com/litianc/w2f-cli/issues/60)
+- 11 [图片端云飞书与媒体完整确认](https://github.com/litianc/w2f-cli/issues/61)
+- 12 [文件与视频采集、存档和飞书接收](https://github.com/litianc/w2f-cli/issues/62)
+- 13 [表情资源端云存档与飞书呈现](https://github.com/litianc/w2f-cli/issues/63)
+- 14 [链接卡片与引用回复贯通](https://github.com/litianc/w2f-cli/issues/64)
+- 15 [合并转发完整内容与混合资源贯通](https://github.com/litianc/w2f-cli/issues/65)
+- 16 [媒体待补处置与防重复补发](https://github.com/litianc/w2f-cli/issues/66)
+- 17 [云端人员、实名确认与后续消息署名](https://github.com/litianc/w2f-cli/issues/67)
+- 18 [云端群名跟随与绑定名称管理](https://github.com/litianc/w2f-cli/issues/68)
+- 19 [目标变更新建绑定并保留旧记录](https://github.com/litianc/w2f-cli/issues/69)
+- 20 [强制换机、旧授权失效与源库异常核对](https://github.com/litianc/w2f-cli/issues/70)
+- 21 [正常换机排空、验证接续与授权交接](https://github.com/litianc/w2f-cli/issues/71)
+- 22 [备份恢复后存档核对与飞书防重复](https://github.com/litianc/w2f-cli/issues/72)
+- 23 [Mac 手动升级、兼容回退与保留数据卸载](https://github.com/litianc/w2f-cli/issues/73)
+- 24 [Windows 采集客户端适配与固定版本交付](https://github.com/litianc/w2f-cli/issues/74)
+- 25 [按已定方式交付常驻故障提醒与处置入口](https://github.com/litianc/w2f-cli/issues/75)
+- 26 [尽力类型处理与明确占位](https://github.com/litianc/w2f-cli/issues/76)
+- 27 [发布完整原型并执行版本验收](https://github.com/litianc/w2f-cli/issues/77)
+
+第 1 张已完成本地实现与验证并关闭；第 2 张开始开发。#47 的提醒方式与 #43 的整版验收决议仍待完成，未因发布开发票而关闭。

@@ -1,6 +1,6 @@
 # 云端人员、实名确认与后续消息署名
 
-状态：草案，尚未发布。确认拆分后发布为规格子票并标记 ready-for-agent；有阻塞的票只在前置完成后开工。
+状态：已确认并发布，[GitHub #67](https://github.com/litianc/w2f-cli/issues/67)。ready-for-agent；按未关闭前置决定开工顺序。
 
 ## Parent
 

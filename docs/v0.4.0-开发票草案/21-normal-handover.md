@@ -1,6 +1,6 @@
 # 正常换机排空、验证接续与授权交接
 
-状态：草案，尚未发布。确认拆分后发布为规格子票并标记 ready-for-agent；有阻塞的票只在前置完成后开工。
+状态：已确认并发布，[GitHub #71](https://github.com/litianc/w2f-cli/issues/71)。ready-for-agent；按未关闭前置决定开工顺序。
 
 ## Parent
 
