@@ -192,10 +192,25 @@ print(json.dumps({'unit':s['unit'],'armed':True}))
                 counts=db.execute('''SELECT COUNT(*) total,COALESCE(SUM(acknowledged_at IS NOT NULL),0) acknowledged
                     FROM outbox WHERE stream_id=? AND sequence>?''',(g['stream_id'],self.after)).fetchone()
                 deferred=db.execute('SELECT COUNT(*) FROM deferred_source WHERE stream_id=? AND first_seen>=?',(g['stream_id'],self.started)).fetchone()[0]
+                deferred_total=db.execute('SELECT COUNT(*) FROM deferred_source WHERE stream_id=?',(g['stream_id'],)).fetchone()[0]
                 groups.append(dict(name=g['name'],binding_id=g['binding_id'],read_cursor=s['read_cursor'],
                     collection_error=s['error_code'],upload_error=s['upload_error'],text_collected=counts['total'],
-                    acknowledged=counts['acknowledged'],pending=counts['total']-counts['acknowledged'],deferred=deferred))
+                    acknowledged=counts['acknowledged'],pending=counts['total']-counts['acknowledged'],
+                    deferred=deferred,deferred_total=deferred_total))
         return groups
+
+    def record_cloud(self,cloud):
+        self.report['groups']=self.local_snapshot()
+        for g,c in zip(self.report['groups'],cloud):
+            g.update(cloud_jobs=c['jobs'],delivery_enabled=c['delivery_enabled'],pause_reason=c['pause_reason'])
+        self.checkpoint()
+
+    def require_active(self,cloud):
+        paused=[dict(name=g['name'],pause_reason=c['pause_reason'])
+            for g,c in zip(self.plan['groups'],cloud) if not c['delivery_enabled']]
+        if paused and time.time()<self.deadline:
+            self.report.update(failure_reason='sender_paused',sender_pauses=paused)
+            raise ValueError('Cloud delivery paused; review before continuing')
 
     def samples(self,cloud):
         self.report['recipient_samples']=[]
@@ -243,6 +258,8 @@ print(json.dumps({'unit':s['unit'],'armed':True}))
                 now=time.monotonic()
                 if not schedule.ready(now):time.sleep(min(1,max(0,self.deadline-time.time())));continue
                 schedule.begin(now)
+                cloud=self.control('snapshot');self.record_cloud(cloud);self.require_active(cloud)
+                if time.time()>=self.deadline:break
                 args=['collect','--defer-unsupported']
                 for g in self.plan['groups']:args+=['--talker',g['talker']]
                 local=self.operator.client(*args,ok=False)
@@ -254,8 +271,7 @@ print(json.dumps({'unit':s['unit'],'armed':True}))
                 error=(upload.get('error') or {}).get('code')
                 if error and error!='cloud_retryable':raise ValueError('Upload authorization or recovery needs review')
                 if any(e['code']!='cloud_retryable' for e in upload.get('errors',[])):raise ValueError('A stream upload needs review')
-                cloud=self.control('snapshot');self.report['groups']=self.local_snapshot()
-                for g,c in zip(self.report['groups'],cloud):g.update(cloud_jobs=c['jobs'],delivery_enabled=c['delivery_enabled'],pause_reason=c['pause_reason'])
+                cloud=self.control('snapshot');self.record_cloud(cloud);self.require_active(cloud)
                 self.report['cycles']+=1;self.checkpoint()
                 if error or upload.get('errors'):schedule.fail(time.monotonic())
                 else:schedule.finish(time.monotonic(),delivered=upload.get('pending_count',0))
@@ -267,9 +283,7 @@ print(json.dumps({'unit':s['unit'],'armed':True}))
                 cloud=self.control('pause');self.report['delivery_paused']=all(not g['delivery_enabled'] for g in cloud)
                 if self.report['delivery_paused'] and self.report.get('guard_unit'):
                     self.operator.ssh(['systemctl','stop',self.report['guard_unit']+'.timer'],ok=False)
-                self.report['groups']=self.local_snapshot()
-                for g,c in zip(self.report['groups'],cloud):g.update(cloud_jobs=c['jobs'])
-                self.checkpoint()
+                self.record_cloud(cloud)
                 self.samples(self.control('samples'))
             except BaseException as exc:
                 self.report['final_check_error']=type(exc).__name__

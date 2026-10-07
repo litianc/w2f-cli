@@ -27,7 +27,7 @@ For this text-only window, `collect --defer-unsupported` explicitly persists eac
 
 ## Observe and stop
 
-The private `status.json` records PID/deadline, client/cloud versions, fingerprints, last action, per-group local text/pending/deferred counts, collection/upload errors, independent cloud job counts, CPU time and native RSS units. Verify command/start time and report age before treating the PID as live. Inspect actual process CPU/memory for idle-cost baselines; no performance threshold is approved by these observations.
+The private `status.json` records PID/deadline, client/cloud versions, fingerprints, last action, per-group local text/pending counts, collection/upload errors, independent cloud job counts, CPU time and native RSS units. `deferred` counts unsupported rows first seen during this window; `deferred_total` includes all retained unsupported rows for that stream. An unexpected sender pause stops further collection/upload and retains its reason in the final report; an expiry pause ends the window normally. Verify command/start time and report age before treating the PID as live. Inspect actual process CPU/memory for idle-cost baselines; no performance threshold is approved by these observations.
 
 Early stop creates `stop.requested` in the exact run and/or sends SIGTERM only after matching its process command and state. Signals terminate an in-flight CLI child and reach final pause. Stop only owned resources. When follow-ups were requested, use a thread heartbeat for status/completion reports; it does not replace the collector or deadline guard.
 
