@@ -66,6 +66,14 @@ class Applications:
             raise StoreError('not_found',404)
         return row
 
+    def _mutable(self, db, user_id, application_id, expected_revision):
+        current=self._row(db,user_id,application_id)
+        if current['removed']:
+            raise StoreError('application_removed',409)
+        if current['revision']!=expected_revision:
+            raise StoreError('application_changed',409)
+        return current
+
     @contextmanager
     def _write(self, app_id):
         # Both sender and administrator acquire app before global lock. The
@@ -127,11 +135,7 @@ class Applications:
             raise ProtocolError('Invalid display name')
         with self._write(application['app_id']) as db:
             user_row(db,user_id,enabled=True)
-            current=self._row(db,user_id,application_id)
-            if current['removed']:
-                raise StoreError('application_removed',409)
-            if current['revision']!=expected_revision:
-                raise StoreError('application_changed',409)
+            self._mutable(db,user_id,application_id,expected_revision)
             db.execute('''UPDATE w2f_applications SET display_name=%s,secret_cipher=%s,revision=revision+1,
                 checks=NULL,checked_at=NULL WHERE id=%s''',
                 (display_name,self.cipher.encrypt(app_secret.encode()).decode(),application_id))
@@ -145,11 +149,7 @@ class Applications:
             raise ProtocolError('Invalid application operation')
         with self._write(application['app_id']) as db:
             user_row(db,user_id,enabled=action=='enable')
-            current=self._row(db,user_id,application_id)
-            if current['removed']:
-                raise StoreError('application_removed',409)
-            if current['revision']!=expected_revision:
-                raise StoreError('application_changed',409)
+            current=self._mutable(db,user_id,application_id,expected_revision)
             enabled=action=='enable'
             if action=='remove' or current['enabled']!=enabled:
                 db.execute('''UPDATE w2f_applications SET enabled=%s,removed=%s,revision=revision+1,
@@ -196,7 +196,8 @@ class Applications:
             raise StoreError('application_unavailable',409)
         transport=Feishu(self.store.settings.environment,'/run/secrets/feishu_apps',
                          os.environ.get('W2F_FEISHU_BASE_URL','https://open.feishu.cn'),credentials_provider=self.credential)
-        checks=dict(authentication='not_checked',bot='not_checked',chat_list='not_checked',target_delivery='not_checked')
+        checks=dict(authentication='not_checked',bot='not_checked',application_status='not_checked',
+                    chat_list='not_checked',target_delivery='not_checked')
         try:
             token=transport.token(application['app_id'],user_id)
             checks['authentication']='passed'

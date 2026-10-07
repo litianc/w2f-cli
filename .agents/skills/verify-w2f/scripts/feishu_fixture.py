@@ -42,8 +42,13 @@ class Handler(BaseHTTPRequestHandler):
             if mode=='permission' and 'chats?' in self.path:
                 self.reply(400,dict(code=99991672,msg='untrusted error '+control['apps'][app])); return
             if self.path=='/open-apis/bot/v3/info':
-                self.reply(200,dict(code=0,bot=dict(activate_status=1 if mode=='no_bot' else 2,
+                if mode=='no_bot':
+                    self.reply(400,dict(code=232025)); return
+                activation=int(mode.removeprefix('activation_')) if mode.startswith('activation_') else '2' if mode=='invalid_bot' else 2
+                self.reply(200,dict(code=0,bot=dict(activate_status=activation,
                     app_name='测试机器人',open_id='ou_fixture'))); return
+            if mode=='invalid_chats':
+                self.reply(200,dict(code=0,data=dict(items='invalid',has_more=False))); return
             self.reply(200,dict(code=0,data=dict(items=[] if mode=='empty' else [dict(chat_id='oc_fixture',name='测试群')],has_more=False))); return
         prefix='/open-apis/im/v1/messages/'
         if self.path.startswith(prefix):
@@ -71,12 +76,18 @@ class Handler(BaseHTTPRequestHandler):
             CURRENT_CONFIGURATION=body
             self.reply(200,dict(configured=True)); return
         if self.path=='/open-apis/auth/v3/tenant_access_token/internal':
-            allowed=configuration()['apps']
+            current=configuration()
+            allowed=current['apps']
             with connect() as db:
                 db.execute('INSERT INTO auth_attempts(app,accepted) VALUES(?,?)',
                     (body.get('app_id'),int(allowed.get(body.get('app_id'))==body.get('app_secret'))))
             if allowed.get(body.get('app_id')) != body.get('app_secret'):
                 self.reply(400,dict(code=10003)); return
+            mode=current.get('app_modes',{}).get(body['app_id'])
+            if mode=='auth_unavailable':
+                self.reply(503,dict(code=500)); return
+            if mode=='auth_invalid':
+                self.reply(200,dict(code=False,tenant_access_token='fixture-token-'+body['app_id'],expire=7200)); return
             self.reply(200,dict(code=0,tenant_access_token='fixture-token-'+body['app_id'],expire=7200)); return
         if self.path!='/open-apis/im/v1/messages?receive_id_type=chat_id':
             self.reply(404,dict(code=404)); return

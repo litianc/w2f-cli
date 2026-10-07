@@ -75,14 +75,17 @@ class Feishu:
             except DeliveryError:
                 return 'unavailable',{}
         bot,body=read('/open-apis/bot/v3/info')
+        activation='not_checked'
         if bot=='passed':
             info=body.get('bot')
-            if not isinstance(info,dict) or type(info.get('activate_status')) is not int:
+            if (not isinstance(info,dict) or type(info.get('activate_status')) is not int
+                    or info['activate_status'] not in range(7)):
                 bot='invalid_response'
-            elif info['activate_status']!=2:
-                bot='not_enabled'
+            else:
+                activation={0:'pending_install',1:'tenant_disabled',2:'passed',3:'pending_enable',
+                            4:'pending_enable',5:'license_disabled',6:'license_disabled'}[info['activate_status']]
         chats='not_checked'
-        if bot=='passed':
+        if bot=='passed' and activation=='passed':
             chats,body=read('/open-apis/im/v1/chats?page_size=1')
             if chats=='passed':
                 data=body.get('data')
@@ -91,7 +94,7 @@ class Feishu:
                     chats='invalid_response'
                 elif not data['items']:
                     chats='invalid_response' if data['has_more'] else 'empty'
-        return dict(bot=bot,chat_list=chats)
+        return dict(bot=bot,application_status=activation,chat_list=chats)
 
     def _request(self, path, payload, token=None, send=True):
         headers={'Content-Type':'application/json; charset=utf-8'}

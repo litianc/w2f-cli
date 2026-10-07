@@ -13,6 +13,8 @@ from w2f_protocol.ingest import ProtocolError
 
 STATES=dict(passed='已通过',not_checked='未检查',empty='权限已通过，暂无可见群',
     permission_denied='缺少权限',not_enabled='未启用机器人能力',rejected='被拒绝，请检查配置',
+    pending_install='等待租户安装应用',tenant_disabled='租户已停用应用',pending_enable='等待租户启用应用',
+    license_disabled='应用授权或套餐已失效',
     unavailable='暂时不可用，请稍后检查',invalid_response='返回异常，请重新检查')
 
 
@@ -67,7 +69,8 @@ def install(app, store, authenticate):
         content+=f'<p>Secret：{"••••••••" if a["secret_configured"] else "未配置"}</p><p>配置版本：{a["revision"]}</p></section>'
         content+='<section><h2>认证与权限检查</h2><p>以所选应用身份检查；不会取得试用者的通讯录授权。</p>'
         checks=a['checks'] or {}
-        for key,name in [('authentication','认证'),('bot','机器人'),('chat_list','群检索'),('target_delivery','目标群发送与回查')]:
+        for key,name in [('authentication','认证'),('bot','机器人'),('application_status','租户应用状态'),
+                         ('chat_list','群检索'),('target_delivery','目标群发送与回查')]:
             content+=f'<p>{name}：{esc(STATES.get(checks.get(key,"not_checked"),"返回异常"))}</p>'
         if a['checked_at']:
             content+=f'<p>最近检查：{esc(a["checked_at"])}</p>'

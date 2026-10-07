@@ -153,9 +153,12 @@ class ReleaseManager:
         metadata = json.loads(self.run(['docker','image','inspect',image]).stdout)[0]
         return metadata['Config'].get('Labels',{}).get('w2f.delivery') == '2'
 
-    def ensure_application_compatibility(self, image: str):
+    def supports_applications(self, image: str):
         metadata = json.loads(self.run(['docker','image','inspect',image]).stdout)[0]
-        if metadata['Config'].get('Labels',{}).get('w2f.applications') == '1':
+        return metadata['Config'].get('Labels',{}).get('w2f.applications') == '1'
+
+    def ensure_application_compatibility(self, image: str):
+        if self.supports_applications(image):
             return
         # Old senders ignore managed app ownership, disable and removal. Never
         # select one once an application exists, even if its Secret is removed.
@@ -178,11 +181,29 @@ class ReleaseManager:
 
     def activate(self, image: str):
         candidate = self.describe_image(image)
-        self.ensure_application_compatibility(candidate['id'])
         history_file = self.state / "releases.json"
         history = json.loads(history_file.read_text()) if history_file.exists() else {}
         previous = history.get("current")
+        quiesced=not self.supports_applications(candidate['id'])
+        if quiesced:
+            # Close intake/admin writes before checking. Otherwise an app could
+            # commit between the empty-table observation and image selection.
+            self.compose('stop','gateway','app','sender')
+            try:
+                self.ensure_application_compatibility(candidate['id'])
+            except Exception:
+                if previous and self.supports_applications(previous['id']):
+                    try:
+                        self.select_image(previous['id'])
+                        self.up()
+                        self.verify(previous['revision'],previous['id'])
+                    except Exception:
+                        self.compose('stop','gateway','app','sender')
+                        raise RuntimeError('Unsafe downgrade rejected; safe service recovery failed, data retained') from None
+                raise
         if previous and previous["id"] == candidate["id"]:
+            if quiesced:
+                self.up()
             self.verify(candidate["revision"], candidate["id"])
             return
         if previous:
@@ -197,6 +218,8 @@ class ReleaseManager:
                 try:
                     # The candidate may have introduced managed credentials
                     # before failing; check again before automatic fallback.
+                    if not self.supports_applications(previous['id']):
+                        self.compose('stop','gateway','app','sender')
                     self.ensure_application_compatibility(previous['id'])
                     self.select_image(previous["id"])
                     self.up()

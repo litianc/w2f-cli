@@ -185,8 +185,24 @@ def main():
             manager.verify(args.revision)
             before_history=(root/'state/releases.json').read_bytes()
             before_config=manager.env_file.read_bytes()
+            real_compatibility=manager.ensure_application_compatibility
+            def verify_quiesced_compatibility(candidate_id):
+                assert not manager.compose('ps','--status','running','-q','app','gateway','sender').stdout.strip()
+                password=(root/'state/secrets/admin_password').read_text().strip()
+                authorization='Basic '+base64.b64encode(('admin:'+password).encode()).decode()
+                request=urllib.request.Request(url+'/api/admin/users/'+managed_user+'/apps',
+                    data=json.dumps(dict(request_id=str(uuid.uuid4()),app_id='cli_racing_fixture',
+                        app_secret='synthetic-'+uuid.uuid4().hex,display_name='late administrator write')).encode(),
+                    headers={'Authorization':authorization,'Content-Type':'application/json'})
+                try:
+                    opener.open(request,timeout=3)
+                    raise AssertionError('Administrator request accepted during compatibility check')
+                except urllib.error.URLError as exc:
+                    assert not isinstance(exc,urllib.error.HTTPError)
+                real_compatibility(candidate_id)
             try:
-                manager.activate(legacy_image)
+                with patch.object(manager,'ensure_application_compatibility',side_effect=verify_quiesced_compatibility):
+                    manager.activate(legacy_image)
                 raise AssertionError('Downgrade ignored managed application state')
             except ValueError as exc:
                 assert 'application-aware' in str(exc)

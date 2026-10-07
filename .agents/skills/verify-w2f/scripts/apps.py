@@ -48,7 +48,8 @@ def drive(run, data):
     status, checked=admin(run,data,base+'/'+saved['id']+'/check',{})
     assert status==200, f'Check app HTTP {status}'
     control.save(run/'evidence/app-preflight.json',dict(status=status,checks=checked['checks']))
-    assert checked['checks']==dict(authentication='passed',bot='passed',chat_list='passed',target_delivery='not_checked'), checked['checks']
+    assert checked['checks']==dict(authentication='passed',bot='passed',application_status='passed',
+        chat_list='passed',target_delivery='not_checked'), checked['checks']
     assert checked['checked_at'] and secret not in json.dumps(checked)
     assert admin(run,data,base+'/'+saved['id'])[1]==checked
     cases=['persist_mask_and_recreate','bounded_selected_bot_permission_preflight']
@@ -60,6 +61,16 @@ def drive(run, data):
         if mode=='no_bot':
             assert observed['checks']['bot']=='not_enabled'
     cases.append('permission_empty_and_bot_capability_distinguished')
+    for state,expected in [(0,'pending_install'),(1,'tenant_disabled'),(3,'pending_enable'),
+                           (4,'pending_enable'),(5,'license_disabled'),(6,'license_disabled')]:
+        e2e.configure_feishu(run,data,dict(apps={app_id:secret},modes={},app_modes={app_id:'activation_'+str(state)}))
+        observed=admin(run,data,base+'/'+saved['id']+'/check',{})[1]['checks']
+        assert observed['bot']=='passed' and observed['application_status']==expected and observed['chat_list']=='not_checked'
+    for mode,key,expected in [('invalid_bot','bot','invalid_response'),('invalid_chats','chat_list','invalid_response'),
+                             ('auth_unavailable','authentication','unavailable'),('auth_invalid','authentication','rejected')]:
+        e2e.configure_feishu(run,data,dict(apps={app_id:secret},modes={},app_modes={app_id:mode}))
+        assert admin(run,data,base+'/'+saved['id']+'/check',{})[1]['checks'][key]==expected
+    cases.append('tenant_activation_missing_capability_unavailability_and_malformed_responses_distinguished')
     e2e.configure_feishu(run,data,dict(apps={app_id:secret},modes={}))
     new_secret='synthetic-'+uuid.uuid4().hex
     status, changed=admin(run,data,base+'/'+saved['id']+'/credentials',dict(expected_revision=saved['revision'],
