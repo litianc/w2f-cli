@@ -48,6 +48,8 @@ jobs:
         run: python .agents/skills/verify-w2f/scripts/e2e.py
       - name: Ordered cloud delivery and Feishu fault recovery
         run: python .agents/skills/verify-w2f/scripts/delivery.py
+      - name: Multiple source groups into one Feishu target
+        run: python .agents/skills/verify-w2f/scripts/fan_in.py
       - name: TLS, authentication, persistent volumes and rollback
         env:
           RELEASE: ${{ github.sha }}

@@ -31,7 +31,7 @@ Report feature ID, actual commands, source identity, result and retained evidenc
 
 - [Lark CLI recipient readback](recipient-readback.md): exact real text receipts fetched as the receiving user; automatic acceptance, explicit Profile/identity, no new send.
 
-- [Cloud delivery](cloud-delivery.md): actual cloud sender and private Feishu HTTP fixture; ordered persisted parts, retry/unknown outcomes, ownership and recovery.
+- [Cloud delivery](cloud-delivery.md): actual cloud sender and private Feishu HTTP fixture; ordered persisted parts, retry/unknown outcomes, ownership, recovery and multiple source groups into one target.
 
 - [Text cloud intake](text-cloud-e2e.md): actual client, verified HTTPS and Postgres; lost acknowledgments, restart, tenant authorization, ordered atomic writes and seven-day retention. No Feishu sending.
 - [Cloud login](cloud-login.md): anonymous challenge, wrong password, correct credentials at both protected routes.

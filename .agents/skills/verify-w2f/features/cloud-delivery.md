@@ -17,3 +17,9 @@ The test advances time only through the sender's clock input, not by editing rec
 Retained evidence: `sending.json`, `faults.json`, `feishu-final.json`, `m1-compatibility.json`, `trace.jsonl`, `delivery.json`, source fingerprints, build/launch logs, client/cloud snapshots and `cleanup.json`. Payloads are synthetic. Runtime secrets and private keys are deleted. This is proof of the simulated Feishu boundary; real reception needs M3's dedicated server, application, test group and message readback.
 
 Operator configuration, pause/recovery semantics and topology upgrade constraints: [cloud delivery guide](../../../../docs/v0.4.0-云端投递操作.md).
+
+## Multiple source groups into one target
+
+Run `.venv-cloud/bin/python .agents/skills/verify-w2f/scripts/fan_in.py` for one real client/device with two synthetic source groups and two independent cloud bindings targeting the same app/chat. Its owned fixture, strict HTTPS, Postgres and sender follow the same launch/doctor/cleanup boundary above. `fan-in.json` must pass and `cleanup.json` must report cleaned; `fan-in-state.json` and `trace.jsonl` retain actual messages, jobs, parts and captured requests.
+
+Proof requires both groups' identical local IDs and identical text to remain distinct events and produce two receipts; source histories before enablement are excluded. Pause one binding, collect/upload new text from both, observe the other deliver, then resume the paused backlog. Replay must create no extra jobs, attempts or receipts. This does not prove real WeChat collection or real Feishu reception. Cloud archives retain source identity; current Feishu text contains sender and body without an automatic source-group prefix. Use separate marked test texts for real reception until source-group display is implemented.
