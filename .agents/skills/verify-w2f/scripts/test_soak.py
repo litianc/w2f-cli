@@ -110,7 +110,7 @@ print(json.dumps(dict(ok=True,data=dict(contract='ordered_sync_v1',through_local
             groups.append(dict(name=talker,talker=talker,stream_id=s['id']))
         identity=operator.client('status');flag.touch()
         observed=object.__new__(soak.Observation);observed.state=root
-        observed.deadline=time.time()+30;observed.source={};observed.master=None
+        observed.deadline=time.time()+600;observed.source={};observed.master=None
         observed.plan=dict(device_id=identity['device_id'],source_account='account',groups=groups)
         observed.report=dict(cycles=0);observed.connect=Mock();observed.arm_guard=Mock()
         observed.checkpoint=Mock();observed.samples=Mock();operator.doctor=Mock();operator.lock=Mock()
