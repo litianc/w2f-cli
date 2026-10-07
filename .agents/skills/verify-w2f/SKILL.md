@@ -8,6 +8,7 @@ description: Verify W2F cloud management, HTTPS authentication, and runtime isol
 Run from the **v0.4.0 development checkout**, never main. Read [features/README.md](features/README.md), then choose the relevant path:
 
 - Explicitly authorized real server/Feishu or Mac input: follow [Live text verification](features/live-text.md); its private evidence and recipient verification are separate from CI. Use [Lark CLI recipient readback](features/recipient-readback.md) to automatically confirm text accessibility as the receiving user.
+- Explicitly authorized continuous real text monitoring: follow [Continuous observation](features/live-observation.md); keep selected delivery enabled for the bounded window, arm the server deadline guard, and pause at its end.
 - Administrator Feishu application setup, permission preflight, credential rotation and enable/disable/remove: follow [Feishu applications](features/feishu-apps.md).
 - Cloud sending, persisted parts and failure recovery: follow [Cloud delivery](features/cloud-delivery.md), with a private simulated Feishu endpoint.
 - Multiple source groups feeding one Feishu group: use `scripts/fan_in.py` through `.venv-cloud/bin/python`, following the fan-in section of [Cloud delivery](features/cloud-delivery.md). Real group names/IDs and reception require the separate live path.

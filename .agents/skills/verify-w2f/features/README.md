@@ -28,6 +28,7 @@ Report feature ID, actual commands, source identity, result and retained evidenc
 - [Administrator onboarding and device enrollment](enrollment.md): real user/code/device forms and APIs, client preflight, concurrent single consumption, revocation, durable enrollment retry and operation audit.
 
 - [Live text verification](live-text.md): M3 real cloud/Feishu and M4 Mac input; explicit private configuration, bounded sending/readback, recipient accessibility confirmation.
+- [Continuous observation](live-observation.md): authorized multi-group window, coalesced collection/upload, preserved unsupported records, server deadline pause and sampled user readback.
 
 - [Lark CLI recipient readback](recipient-readback.md): exact real text receipts fetched as the receiving user; automatic acceptance, explicit Profile/identity, no new send.
 

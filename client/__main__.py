@@ -22,11 +22,16 @@ def main():
     init.add_argument('--max-pending-bytes', type=int, default=64*1024*1024)
     enable = sub.add_parser('enable')
     enable.add_argument('--talker', required=True)
-    sub.add_parser('collect', help='执行一轮有界快照采集，不发送飞书或上传云端')
+    collect = sub.add_parser('collect', help='执行一轮有界快照采集，不发送飞书或上传云端')
+    collect.add_argument('--defer-unsupported', action='store_true', help='显式保留非文本源记录到本地待支持队列，继续采集文本；不上传附件或伪造确认')
+    collect.add_argument('--talker', action='append', help='只采集指定的已启用群，可重复')
     sub.add_parser('status')
     pending = sub.add_parser('pending')
     pending.add_argument('--after', type=int, default=0)
     pending.add_argument('--limit', type=int, default=100)
+    deferred = sub.add_parser('deferred', help='查看保存在本地、尚未上传或投递的待支持源记录')
+    deferred.add_argument('--after', type=int, default=0)
+    deferred.add_argument('--limit', type=int, default=100)
     connect = sub.add_parser('connect')
     connect.add_argument('--credentials-file', required=True)
     connect.add_argument('--url', required=True)
@@ -48,8 +53,10 @@ def main():
             result = collector.initialize(a.reader, a.account, a.page_size, a.max_pending_bytes)
         elif a.command == 'enable':
             result = collector.enable(a.talker)
-        elif a.command == 'pending':
-            result = collector.pending(a.after, a.limit)
+        elif a.command in {'pending','deferred'}:
+            result = getattr(collector,a.command)(a.after, a.limit)
+        elif a.command == 'collect':
+            result = collector.collect(a.defer_unsupported,a.talker)
         elif a.command == 'connect':
             result = Uploader(collector).connect(a.credentials_file, a.url, a.ca_file)
         elif a.command in {'upload', 'retained', 'prune'}:

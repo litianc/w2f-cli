@@ -101,6 +101,18 @@ class ReceiptProof(unittest.TestCase):
         with self.assertRaisesRegex(recipient.ProofError, 'renderer_differs_or_unavailable'):
             recipient.renderer_matches('0' * 40)
 
+    def test_pinned_older_renderer_remains_exact_despite_application_lifecycle_changes(self):
+        recipient.renderer_matches('59b47aad27780ce76a8b9075794f7f2a4dddba93')
+        # A changed format inside payload creation must still block reception proof.
+        real=recipient.bounded_run
+        def changed(args,**kwargs):
+            result=real(args,**kwargs)
+            if args[-1].endswith(':cloud/delivery.py'):
+                result.stdout=result.stdout.replace("'未知发言人'","'different-rendering'")
+            return result
+        with patch.object(recipient,'bounded_run',side_effect=changed),self.assertRaises(recipient.ProofError):
+            recipient.renderer_matches('59b47aad27780ce76a8b9075794f7f2a4dddba93')
+
 
 class CliBoundary(unittest.TestCase):
     def setUp(self):

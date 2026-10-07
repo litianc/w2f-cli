@@ -154,6 +154,44 @@ class ClientCollection(unittest.TestCase):
         self.assertEqual(media['streams'][0]['read_cursor'], 2)
         self.assertEqual(media['pending_count'], 2)
 
+    def test_explicit_text_observation_preserves_nontext_and_continues_after_it(self):
+        self.initialize(page_size=2)
+        self.command('enable', '--talker', 'synthetic-room')
+        rows = self.rows(3)
+        rows[1].update(kind_name='image', local_type=3, text='[图片]')
+        self.source.write_text(json.dumps(rows), encoding='utf-8')
+        status = self.command('collect', '--defer-unsupported')
+        self.assertEqual([e['message']['local_id'] for e in self.command('pending')['events']], [1, 3])
+        self.assertEqual(status['deferred_count'], 1)
+        saved = self.command('deferred')['messages']
+        self.assertEqual(saved[0]['message'], rows[1])
+        self.assertEqual(status['streams'][0]['read_cursor'], 3)
+        self.command('collect', '--defer-unsupported')
+        self.assertEqual(self.command('deferred')['messages'], saved)
+
+    def test_deferred_source_records_share_capacity_and_failed_page_is_atomic(self):
+        self.initialize(page_size=1,max_pending_bytes=300)
+        self.command('enable','--talker','synthetic-room')
+        rows=self.rows(2)
+        for row in rows:row.update(kind_name='image',local_type=3,text='[图片]')
+        self.source.write_text(json.dumps(rows),encoding='utf-8')
+        status=self.command('collect','--defer-unsupported',ok=False)
+        self.assertEqual(status['streams'][0]['error_code'],'queue_full')
+        self.assertEqual(status['streams'][0]['read_cursor'],1)
+        self.assertEqual(status['deferred_count'],1)
+        saved=self.command('deferred')
+        self.command('collect','--defer-unsupported',ok=False)
+        self.assertEqual(self.command('deferred'),saved)
+
+    def test_unknown_selected_group_cannot_collect_any_existing_group(self):
+        self.initialize()
+        self.command('enable','--talker','synthetic-room')
+        self.rows(1)
+        self.command('collect','--talker','not-authorized',ok=False)
+        self.assertEqual(self.command('pending')['events'],[])
+        self.command('collect','--talker','synthetic-room')
+        self.assertEqual(self.command('status')['pending_count'],1)
+
     def test_partial_scan_restart_keeps_fixed_snapshot_before_newer_rows(self):
         self.initialize(page_size=2)
         self.command('enable', '--talker', 'synthetic-room')

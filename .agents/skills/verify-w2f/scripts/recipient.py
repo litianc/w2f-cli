@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only Lark CLI proof that a recipient can fetch W2F's delivered text."""
 import argparse
+import ast
 import hashlib
 import json
 import re
@@ -30,8 +31,28 @@ def renderer_matches(release):
     """Use the deployed rendering contract, never silently guess an older layout."""
     for name in ('cloud/delivery.py', 'w2f_protocol/text.py'):
         result = bounded_run(['git', 'show', release + ':' + name], cwd=ROOT, timeout=10)
-        if result.returncode or result.stdout != (ROOT / name).read_text(encoding='utf-8'):
+        local=(ROOT / name).read_text(encoding='utf-8')
+        if result.returncode:
             raise ProofError('deployed_renderer_differs_or_unavailable')
+        if name=='cloud/delivery.py':
+            # Credential lifecycle and locks can change without changing text.
+            # Compare the entire payload-producing method and its imported
+            # rendering dependencies, plus the complete shared text module.
+            def contract(source):
+                module=ast.parse(source)
+                methods=[n for c in module.body if isinstance(c,ast.ClassDef) and c.name=='Delivery'
+                    for n in c.body if isinstance(n,ast.FunctionDef) and n.name=='_prepare']
+                if len(methods)!=1:raise ProofError('deployed_renderer_differs_or_unavailable')
+                dependencies=[]
+                for node in module.body:
+                    if isinstance(node,(ast.Import,ast.ImportFrom)) and any(
+                        (a.asname or a.name) in {'json','uuid','Jsonb','attributed_text'} for a in node.names):
+                        dependencies.append(ast.dump(node,include_attributes=False))
+                return ast.dump(methods[0],include_attributes=False),dependencies
+            try:matches=contract(result.stdout)==contract(local)
+            except SyntaxError:matches=False
+        else:matches=result.stdout==local
+        if not matches:raise ProofError('deployed_renderer_differs_or_unavailable')
 
 
 def expected_receipts(meta, delivery):

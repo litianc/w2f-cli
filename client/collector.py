@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import time
 import uuid
 
 
@@ -41,7 +42,7 @@ class Collector:
         db.row_factory = sqlite3.Row
         try:
             marker = db.execute("SELECT value FROM metadata WHERE key='format'").fetchone()
-            if not marker or marker[0] not in {'w2f-client-v040-1', 'w2f-client-v040-2'}:
+            if not marker or marker[0] not in {'w2f-client-v040-1', 'w2f-client-v040-2', 'w2f-client-v040-3'}:
                 raise CollectionError('state_format', '这不是受支持的采集客户端状态库')
             db.execute('PRAGMA synchronous=FULL')
             # Serialize the additive migration; old executables reject the new marker.
@@ -55,6 +56,14 @@ class Collector:
                         db.execute('ALTER TABLE outbox ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0')
                         db.execute('ALTER TABLE streams ADD COLUMN upload_error TEXT')
                         db.execute("UPDATE metadata SET value='w2f-client-v040-2' WHERE key='format'")
+            if marker[0] != 'w2f-client-v040-3':
+                with db:
+                    db.execute('BEGIN IMMEDIATE')
+                    if db.execute("SELECT value FROM metadata WHERE key='format'").fetchone()[0] == 'w2f-client-v040-2':
+                        db.execute('''CREATE TABLE deferred_source(stream_id TEXT NOT NULL,
+                            local_id INTEGER NOT NULL,payload TEXT NOT NULL,payload_bytes INTEGER NOT NULL,
+                            first_seen REAL NOT NULL,PRIMARY KEY(stream_id,local_id))''')
+                        db.execute("UPDATE metadata SET value='w2f-client-v040-3' WHERE key='format'")
             with db:
                 yield db
         finally:
@@ -156,7 +165,7 @@ class Collector:
                        (stream_id, talker, page['through_local_id']))
             return dict(db.execute('SELECT * FROM streams WHERE id=?', (stream_id,)).fetchone())
 
-    def _collect_page(self, stream_id):
+    def _collect_page(self, stream_id, defer_unsupported=False):
         with self.database() as db:
             # Serialize collectors before invoking the source. Status readers use WAL.
             db.execute('BEGIN IMMEDIATE')
@@ -168,17 +177,22 @@ class Collector:
             anchor = (dict(time=stream['page_time'], local_id=stream['page_id'])
                       if stream['page_id'] is not None else None)
             page = self._page(config, stream['talker'], base, stream['snapshot_high'], anchor)
-            staged = []
+            staged, deferred = [], []
             for row in page['messages']:
+                payload = json.dumps(row, ensure_ascii=False, separators=(',', ':'))
                 if (row.get('kind_name') != 'text' or row.get('local_type') != 1
                         or not isinstance(row.get('text'), str)):
-                    raise CollectionError('unsupported_message', '当前采集内核仅支持普通文本；保留该页等待后续支持')
-                payload = json.dumps(row, ensure_ascii=False, separators=(',', ':'))
+                    if not defer_unsupported:
+                        raise CollectionError('unsupported_message', '当前采集内核仅支持普通文本；保留该页等待后续支持')
+                    deferred.append((stream_id, row['local_id'], payload, len(payload.encode('utf-8')), time.time()))
+                    continue
                 staged.append((str(uuid.uuid4()), stream_id, row['local_id'], payload, len(payload.encode('utf-8'))))
             used = db.execute('SELECT COALESCE(SUM(payload_bytes),0) FROM outbox WHERE acknowledged_at IS NULL').fetchone()[0]
-            if used + sum(row[4] for row in staged) > int(config['max_pending_bytes']):
+            used += db.execute('SELECT COALESCE(SUM(payload_bytes),0) FROM deferred_source').fetchone()[0]
+            if used + sum(row[4] for row in staged) + sum(row[3] for row in deferred) > int(config['max_pending_bytes']):
                 raise CollectionError('queue_full', '本地待上传队列已达到容量上限；该页未入队，采集位置保留')
             db.executemany('INSERT INTO outbox(event_id,stream_id,local_id,payload,payload_bytes) VALUES(?,?,?,?,?)', staged)
+            db.executemany('INSERT INTO deferred_source VALUES(?,?,?,?,?)', deferred)
             high = page['through_local_id']
             if page['has_more']:
                 after = page['next']
@@ -189,12 +203,15 @@ class Collector:
                            (high, stream_id))
             return page['has_more']
 
-    def collect(self):
+    def collect(self, defer_unsupported=False, talkers=None):
         with self.database() as db:
-            streams = [row[0] for row in db.execute('SELECT id FROM streams ORDER BY rowid')]
+            rows = db.execute('SELECT id,talker FROM streams ORDER BY rowid').fetchall()
+            if talkers is not None and (not talkers or not set(talkers) <= {r['talker'] for r in rows}):
+                raise CollectionError('configuration', '只能采集已经启用的明确源群')
+            streams = [r['id'] for r in rows if talkers is None or r['talker'] in talkers]
         for stream_id in streams:
             try:
-                while self._collect_page(stream_id):
+                while self._collect_page(stream_id, defer_unsupported):
                     pass
             except CollectionError as exc:
                 with self.database() as db:
@@ -207,10 +224,12 @@ class Collector:
             count, size = db.execute('SELECT COUNT(*),COALESCE(SUM(payload_bytes),0) FROM outbox WHERE acknowledged_at IS NULL AND quarantined=0').fetchone()
             retained, retained_bytes = db.execute('SELECT COUNT(*),COALESCE(SUM(payload_bytes),0) FROM outbox WHERE acknowledged_at IS NOT NULL AND quarantined=0').fetchone()
             quarantined = db.execute('SELECT COUNT(*) FROM outbox WHERE quarantined=1').fetchone()[0]
+            deferred_count, deferred_bytes = db.execute('SELECT COUNT(*),COALESCE(SUM(payload_bytes),0) FROM deferred_source').fetchone()
             streams = [dict(row) for row in db.execute('SELECT * FROM streams ORDER BY rowid')]
         return dict(device_id=config['device_id'], source_account=config['source_account'],
                     pending_count=count, pending_bytes=size, max_pending_bytes=int(config['max_pending_bytes']),
                     retained_count=retained, retained_bytes=retained_bytes, quarantined_count=quarantined,
+                    deferred_count=deferred_count, deferred_bytes=deferred_bytes,
                     recovery_required=bool(config.get('recovery_required')),
                     streams=streams, upload_implemented=True, delivery_implemented=False)
 
@@ -221,3 +240,11 @@ class Collector:
             rows = db.execute('SELECT o.*,s.talker FROM outbox o JOIN streams s ON s.id=o.stream_id WHERE sequence>? AND acknowledged_at IS NULL AND quarantined=0 ORDER BY sequence LIMIT ?', (after, limit)).fetchall()
         events = [outbox_event(row) for row in rows]
         return dict(events=events, next_after=events[-1]['sequence'] if events else after)
+
+    def deferred(self, after=0, limit=100):
+        if after < 0 or not 1 <= limit <= 1000:
+            raise CollectionError('configuration', '待支持消息分页参数无效')
+        with self.database() as db:
+            rows = db.execute('SELECT rowid AS position,* FROM deferred_source WHERE rowid>? ORDER BY rowid LIMIT ?', (after,limit)).fetchall()
+        messages = [dict(position=r['position'],stream_id=r['stream_id'],message=json.loads(r['payload']),first_seen=r['first_seen']) for r in rows]
+        return dict(messages=messages,next_after=messages[-1]['position'] if messages else after)

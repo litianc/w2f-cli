@@ -71,10 +71,15 @@ def drive(run, data):
         delivery.manage(run,data,'target',binding['id'],'--app-id',device['app_id'],'--chat-id',device['chat'])
         delivery.manage(run,data,'resume',binding['id'])
     for path in device['sources'].values():
+        unsupported=source.inject(Path(path),'[图片：本地待支持，不计作云端接收]')
+        unsupported.update(local_type=3,kind_name='image')
+        with source.connect(path) as db:
+            db.execute('UPDATE source SET payload=? WHERE local_id=?',(json.dumps(unsupported,ensure_ascii=False),unsupported['local_id']))
         source.inject(Path(path),'W2F-FANIN 两个群的相同正文 😀')
-    e2e.client(run,data,device['state'],'collect')
+    first_collection=e2e.client(run,data,device['state'],'collect','--defer-unsupported')
+    assert first_collection['deferred_count']==2
     events=e2e.client(run,data,device['state'],'pending')['events']
-    assert len(events)==2 and {e['message']['local_id'] for e in events}=={2}
+    assert len(events)==2 and {e['message']['local_id'] for e in events}=={3}
     assert len({e['event_id'] for e in events})==len({e['stream_id'] for e in events})==2
     assert {e['message']['talker'] for e in events}==set(device['sources'])
     assert e2e.client(run,data,device['state'],'upload')['errors']==[]
@@ -113,12 +118,13 @@ def drive(run, data):
     assert len(sink['attempts'])==len(sink['receipts'])==4
     assert {r['chat'] for r in sink['receipts']}=={device['chat']}
     assert e2e.client(run,data,device['state'],'status')['pending_count']==0
+    assert len(e2e.client(run,data,device['state'],'deferred')['messages'])==2
     control.save(run/'evidence/fan-in-state.json',dict(cloud=before,bindings=statuses,feishu=sink))
     control.compose(run,data,'up','-d','--wait','sender')
     control.doctor(run)
     return dict(result='passed',devices=1,source_groups=2,feishu_targets=1,messages=4,
         same_local_id_and_text_preserved=True,independent_pause_and_backfill=True,
-        replay_new_requests=0,historical_messages_uploaded=0)
+        replay_new_requests=0,historical_messages_uploaded=0,deferred_source_records=2)
 
 
 def main():

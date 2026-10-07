@@ -2,6 +2,8 @@
 
 Use only for explicitly authorized real cloud/Feishu testing. M3 uses a synthetic reader; M4 uses the chosen Mac reader and only messages after enablement. Default CI continues to use disposable `delivery.py`; this recipe sends real messages.
 
+For an explicitly requested continuous observation period, use [Continuous observation](live-observation.md). That recipe keeps selected delivery enabled during the window and pauses at its end; this single-sample recipe still pauses after each deliver call.
+
 ## Preconditions
 
 Pin the tested, deployed full commit. Check the server release status and app/sender health/version; separately confirm the configured gateway/app/db/sender service inventory. The release command does not itself enumerate all four services. Confirm the dedicated user/app/group mapping, bot membership and readback permission. Keep configuration, device tokens, server CA and evidence under this checkout's ignored `.v040-live/`, with directory mode 0700 and JSON mode 0600. An operator installs the app secret on the server for that user; the client never receives it. This driver does not extract or install app secrets.

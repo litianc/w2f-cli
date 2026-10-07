@@ -52,6 +52,7 @@ def fingerprint():
              "deploy/v040/Caddyfile", ".agents/skills/verify-w2f/scripts/control.py")
     names = sorted(set(names) | {str(p.relative_to(ROOT)) for folder in ('cloud', 'client', 'w2f_protocol') for p in (ROOT / folder).glob('*.py')} | {'.dockerignore', 'qa/isolation.py', '.agents/skills/verify-w2f/scripts/e2e.py', '.agents/skills/verify-w2f/scripts/delivery.py', '.agents/skills/verify-w2f/scripts/feishu_fixture.py', '.agents/skills/verify-w2f/scripts/message_fixture.py', '.agents/skills/verify-w2f/scripts/enrollment.py', '.agents/skills/verify-w2f/scripts/apps.py'})
     names.append('.agents/skills/verify-w2f/scripts/fan_in.py')
+    names.extend(['.agents/skills/verify-w2f/scripts/soak.py','.agents/skills/verify-w2f/scripts/recipient.py'])
     return {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in names}
 
 
