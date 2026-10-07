@@ -102,11 +102,11 @@ class Live:
     def manage(self, action, *args):
         return json.loads(self.remote('app',['python','-m','cloud.manage',action,*args]).stdout)
 
-    def client(self, *args, offline=False, ok=True):
+    def client(self, *args, offline=False, ok=True, timeout=60):
         invocation=['-m','client','--state-dir',str(self.client_state),*args]
         if offline:
             invocation=['-c',"import sys; from client.__main__ import main\ndef guard(event,args):\n if event=='socket.connect': raise OSError('verification offline')\nsys.addaudithook(guard)\nraise SystemExit(main())",'--state-dir',str(self.client_state),*args]
-        result=bounded_run([sys.executable,*invocation],cwd=ROOT,timeout=60)
+        result=bounded_run([sys.executable,*invocation],cwd=ROOT,timeout=timeout)
         if ok and result.returncode:
             raise RuntimeError('Client operation failed; exit '+str(result.returncode))
         body=json.loads(result.stdout)

@@ -273,18 +273,35 @@ print(json.dumps({'unit':s['unit'],'armed':True}))
                 if time.time()>=self.deadline:break
                 args=['collect','--defer-unsupported']
                 for g in self.plan['groups']:args+=['--talker',g['talker']]
-                local=self.operator.client(*args,ok=False)
+                # Each selected source may legitimately spend 60 seconds in its
+                # reader. The outer process budget must cover the whole batch.
+                budget=min(75*len(self.plan['groups']),max(1,self.deadline-time.time()))
+                self.report['last_action']='collect';self.checkpoint()
+                collection_timeout=False
+                try:local=self.operator.client(*args,ok=False,timeout=budget)
+                except subprocess.TimeoutExpired:
+                    collection_timeout=True
+                    self.report['collection_timeouts']=self.report.get('collection_timeouts',0)+1
+                    self.checkpoint()
+                    if time.time()>=self.deadline:break
+                    # Completed pages remain durable; interrupted pages roll
+                    # back. Inspect status and retry instead of abandoning the
+                    # entire observation on a temporarily slow source.
+                    local=self.operator.client('status')
                 fatal=[s['error_code'] for s in local['streams'] if s['id'] in {g['stream_id'] for g in self.plan['groups']}
                     and s['error_code'] in {'queue_full','source_changed','recovery_required','reader_contract'}]
                 if fatal:raise ValueError('Collection needs review: '+fatal[0])
                 if time.time()>=self.deadline:break
+                self.report['last_action']='upload';self.checkpoint()
                 upload=self.operator.client('upload',ok=False)
                 error=(upload.get('error') or {}).get('code')
                 if error and error!='cloud_retryable':raise ValueError('Upload authorization or recovery needs review')
                 if any(e['code']!='cloud_retryable' for e in upload.get('errors',[])):raise ValueError('A stream upload needs review')
                 cloud=self.control('snapshot');self.record_cloud(cloud);self.require_active(cloud)
                 self.report['cycles']+=1;self.checkpoint()
-                if error or upload.get('errors'):schedule.fail(time.monotonic())
+                reader_unavailable=any(s['error_code']=='reader_unavailable' for s in local['streams']
+                    if s['id'] in {g['stream_id'] for g in self.plan['groups']})
+                if collection_timeout or reader_unavailable or error or upload.get('errors'):schedule.fail(time.monotonic())
                 else:schedule.finish(time.monotonic(),delivered=upload.get('pending_count',0))
             self.report['phase']='completed'
         except BaseException as exc:

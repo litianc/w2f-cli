@@ -23,6 +23,8 @@ Before resuming, the driver verifies the cloud/source/device/target mapping and 
 
 One process selects the authorized streams, collects through the real reader and runs the real HTTPS uploader. It uses a 60-second idle interval, a 10-second minimum for backlog continuation and bounded upload-failure backoff. Source rollback, capacity, authorization and recovery conflicts stop for review; transient network failure retains pending data. Relevant source fingerprints are fixed; changing that code stops the observation.
 
+The collection subprocess gets 75 seconds per selected group, capped by the remaining window, rather than sharing a single-group 60-second budget across all groups. Slow readers can make a full cycle longer than the idle interval. A collection timeout retains committed pages, rolls back the interrupted page, records `collection_timeouts`, and backs off before retry; reaching the deadline ends and pauses the window. `last_action` distinguishes collection from upload and cloud controls.
+
 For this text-only window, `collect --defer-unsupported` explicitly persists each unsupported reader row in `deferred_source` before advancing local progress. `client deferred` exposes the original identity/payload; these records are not uploaded, media files are not copied and no receipt is invented. They share the capacity limit with pending text. Default `collect` remains strict. Deferred records have no automatic deletion or current cloud replay path: later media/backfill work must reconcile cloud source ordering. Report them as local unsupported records, never successful archive or delivery.
 
 ## Observe and stop
