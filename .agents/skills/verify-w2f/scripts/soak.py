@@ -131,11 +131,22 @@ class Observation:
         args=['ssh','-T','-M','-S',sock,'-p',str(c['ssh_port']),'-o','BatchMode=yes','-o','StrictHostKeyChecking=yes',
             '-o','ConnectTimeout=12','-o','ControlMaster=yes','-o','ControlPersist=no',
             '-o','ServerAliveInterval=15','-o','ServerAliveCountMax=2','-N',c['ssh_host']]
-        self.master=subprocess.Popen(args,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
-        until=time.monotonic()+15
-        while not Path(sock).exists():
-            if self.master.poll() is not None or time.monotonic()>until:raise RuntimeError('SSH observation session unavailable')
-            time.sleep(.1)
+        # The translated SSH port can intermittently reject a new handshake.
+        # Retry only before any cloud switches have been changed.
+        for attempt in range(3):
+            self.report.update(last_action='ssh_connect',ssh_connect_attempt=attempt+1);self.checkpoint()
+            with (self.state/'ssh.log').open('ab') as diagnostic:
+                os.chmod(self.state/'ssh.log',0o600)
+                self.master=subprocess.Popen(args,stdout=subprocess.DEVNULL,stderr=diagnostic,start_new_session=True)
+            until=time.monotonic()+15
+            while self.master.poll() is None and not Path(sock).exists() and time.monotonic()<until:
+                time.sleep(.1)
+            if self.master.poll() is None and Path(sock).exists():break
+            if self.master.poll() is None:
+                os.killpg(self.master.pid,signal.SIGTERM);self.master.wait(timeout=3)
+            self.master=None
+            if attempt==2:raise RuntimeError('SSH observation session unavailable')
+            time.sleep(2*(attempt+1))
         # Live.ssh keeps its trusted host/port/argument handling; select only our
         # exact socket by passing it through a separate, bound implementation.
         def ssh(args,stdin=None,ok=True):
@@ -277,7 +288,8 @@ print(json.dumps({'unit':s['unit'],'armed':True}))
                 else:schedule.finish(time.monotonic(),delivered=upload.get('pending_count',0))
             self.report['phase']='completed'
         except BaseException as exc:
-            self.report.update(phase='stopped' if isinstance(exc,live.VerificationStopped) else 'failed',error_type=type(exc).__name__)
+            self.report.update(phase='stopped' if isinstance(exc,live.VerificationStopped) else 'failed',
+                error_type=type(exc).__name__,failure_action=self.report.get('last_action'))
         finally:
             try:
                 cloud=self.control('pause');self.report['delivery_paused']=all(not g['delivery_enabled'] for g in cloud)
