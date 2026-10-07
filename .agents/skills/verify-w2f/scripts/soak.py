@@ -104,7 +104,7 @@ class Observation:
         self.source={name:hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in
             ('client/collector.py','client/upload.py','client/__main__.py','w2f_protocol/ingest.py',
              'w2f_protocol/text.py','agents/scan_schedule.py','.agents/skills/verify-w2f/scripts/soak.py',
-             '.agents/skills/verify-w2f/scripts/recipient.py')}
+             '.agents/skills/verify-w2f/scripts/live.py','.agents/skills/verify-w2f/scripts/recipient.py')}
         self.report['client_release']=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
         self.report['cloud_release']=self.operator.config['expected_release']
         self.report['source']=self.source
@@ -117,6 +117,7 @@ class Observation:
             self.after=db.execute('SELECT COALESCE(MAX(sequence),0) FROM outbox').fetchone()[0]
         self.spec['after_sequence']=self.after
         self.spec['deadline']=self.deadline
+        self.report['after_sequence']=self.after;self.checkpoint()
 
     def checkpoint(self):
         self.report['updated_at']=time.time()
