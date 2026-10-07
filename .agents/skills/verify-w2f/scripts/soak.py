@@ -164,8 +164,15 @@ s=json.load(sys.stdin)
 root=pathlib.Path(s['root']);directory=root/'state'/'observations';directory.mkdir(mode=0o700,exist_ok=True)
 path=directory/(s['unit']+'.py')
 base=['docker','compose','--env-file',str(root/'state/compose.env'),'-f',str(root/'compose.yaml'),'exec','-T','app','python','-c',s['code']]
-script='\n'.join(['import json,subprocess,sys','p=subprocess.run('+repr(base)+',input='+repr(json.dumps(s['spec']))+',text=True,capture_output=True,timeout=60)',
- 'assert p.returncode==0','rows=json.loads(p.stdout)','assert all(not r["delivery_enabled"] for r in rows)',''])
+script='\n'.join(['import json,os,subprocess,tempfile,time',
+ 'p=subprocess.run('+repr(base)+',input='+repr(json.dumps(s['spec']))+',text=True,capture_output=True,timeout=60)',
+ 'rows=json.loads(p.stdout) if p.returncode==0 else []',
+ 'paused=p.returncode==0 and bool(rows) and all(not r["delivery_enabled"] for r in rows)',
+ 'record={"at":time.time(),"exit_code":p.returncode,"paused":paused,"bindings":rows}',
+ 'fd,name=tempfile.mkstemp(dir='+repr(str(directory))+')',
+ 'with os.fdopen(fd,"w") as out:json.dump(record,out);out.flush();os.fsync(out.fileno())',
+ 'os.replace(name,'+repr(str(path.with_suffix('.result.json')))+')',
+ 'assert paused',''])
 with os.fdopen(os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),'w') as f:f.write(script)
 p=subprocess.run(['systemd-run','--quiet','--collect','--unit='+s['unit'],'--on-calendar='+s['expiry'],
  '--timer-property=AccuracySec=1s','--property=Restart=on-failure','--property=RestartSec=15s',
