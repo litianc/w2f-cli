@@ -23,6 +23,8 @@ Report feature ID, actual commands, source identity, result and retained evidenc
 
 ## Features
 
+- [Administrator onboarding and device enrollment](enrollment.md): real user/code/device forms and APIs, client preflight, concurrent single consumption, revocation, durable enrollment retry and operation audit.
+
 - [Live text verification](live-text.md): M3 real cloud/Feishu and M4 Mac input; explicit private configuration, bounded sending/readback, recipient accessibility confirmation.
 
 - [Lark CLI recipient readback](recipient-readback.md): exact real text receipts fetched as the receiving user; automatic acceptance, explicit Profile/identity, no new send.
@@ -36,4 +38,4 @@ Report feature ID, actual commands, source identity, result and retained evidenc
 - [Legacy binding confirmation controls](legacy-binding-controls.md): existing browser/SQLite confirmation and cancellation regression; not cloud functionality.
 - [Synthetic source messages](synthetic-messages.md): inject text through an executable `ordered_sync_v1` reader; verify the new client's durable queue or the legacy Worker's polling, paging, rendering/receipts and restart without duplicate sends.
 
-Device provisioning and archive queries are currently command/API operations covered by text cloud intake. Add UI entries when management forms and archive browsing land.
+One-time enrollment has its own UI/API proof. Restricted provisioning and archive queries retain text cloud intake coverage; binding, application-secret and archive management pages remain later slices.

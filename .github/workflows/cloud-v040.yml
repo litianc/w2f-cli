@@ -38,6 +38,10 @@ jobs:
       - run: python -m qa.gate .qa-results/v040/report.json
       - name: Cloud boundary tests
         run: python -m unittest discover -s cloud/tests -v
+      - name: Verification helper safety tests
+        run: python -m unittest discover -s .agents/skills/verify-w2f/scripts -p 'test_*.py' -v
+      - name: Administrator enrollment, concurrent consumption and browser forms
+        run: python .agents/skills/verify-w2f/scripts/enrollment.py
       - name: Client HTTPS intake, durable receipts and recovery
         run: python .agents/skills/verify-w2f/scripts/e2e.py
       - name: Ordered cloud delivery and Feishu fault recovery

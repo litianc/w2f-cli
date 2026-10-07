@@ -34,10 +34,17 @@ def main():
     sub.add_parser('upload', help='每群最多上传一批文本，确认后保留恢复副本')
     sub.add_parser('retained')
     sub.add_parser('prune', help='核对云端代次后清理满七天的已确认副本')
+    register = sub.add_parser('enroll', help='只读预检后使用一次性接入码登记；不开始采集')
+    for option in ('reader','account','probe-talker','url','ca-file'):
+        register.add_argument('--'+option,required=True)
+    register.add_argument('--code-file',help='私有 JSON 文件，只有 code 字段；省略时隐藏输入')
     a = parser.parse_args()
     try:
         collector = Collector(a.state_dir)
-        if a.command == 'init':
+        if a.command == 'enroll':
+            from client.enroll import enroll
+            result = enroll(collector,a.reader,a.account,a.probe_talker,a.url,a.ca_file,a.code_file)
+        elif a.command == 'init':
             result = collector.initialize(a.reader, a.account, a.page_size, a.max_pending_bytes)
         elif a.command == 'enable':
             result = collector.enable(a.talker)
@@ -52,7 +59,7 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return int((a.command == 'collect' and any(row['error_code'] for row in result['streams']))
                    or (a.command == 'upload' and bool(result['errors'])))
-    except (CollectionError, OSError, sqlite3.Error) as exc:
+    except (CollectionError, OSError, sqlite3.Error, ValueError, KeyError, TypeError, EOFError) as exc:
         code = exc.code if isinstance(exc, CollectionError) else 'local_state_error'
         # Reader stdout/stderr may contain private content; only emit our own errors.
         message = str(exc) if isinstance(exc, CollectionError) else '本地状态无法初始化或读写；请检查独立目录、权限和磁盘空间'

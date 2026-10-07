@@ -80,6 +80,8 @@ class Store:
                 db.execute('INSERT INTO w2f_delivery_schema VALUES(2)')
             elif db.execute('SELECT version FROM w2f_delivery_schema').fetchall() != [{'version':2}]:
                 raise StoreError('delivery_schema_version',503)
+            from cloud.enrollment import migrate
+            migrate(db)
 
     def provision(self, spec):
         if not isinstance(spec, dict) or set(spec) != {'user_id', 'device_id', 'source_account', 'bindings'}:

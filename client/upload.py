@@ -35,6 +35,24 @@ def private_write(path, content):
         os.fsync(output.fileno())
 
 
+def prepare_endpoint(root, url, ca_file):
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
+            or parsed.path not in ('', '/') or parsed.query or parsed.fragment):
+        raise ValueError('HTTPS endpoint required')
+    ca = Path(ca_file).read_bytes()
+    ssl.create_default_context(cadata=ca.decode('ascii'))
+    ca_name = 'cloud-ca-' + hashlib.sha256(ca).hexdigest() + '.pem'
+    ca_path = root / ca_name
+    if ca_path.is_symlink():
+        raise ValueError('Private CA cannot be a symlink')
+    if not ca_path.exists():
+        private_write(ca_path, ca)
+    elif ca_path.read_bytes() != ca:
+        raise ValueError('Private CA changed')
+    return dict(url=url.rstrip('/'), ca=ca_name)
+
+
 class Uploader:
     def __init__(self, collector, clock=time.time):
         self.collector, self.clock = collector, clock
@@ -42,10 +60,6 @@ class Uploader:
     def connect(self, credentials_file, url, ca_file):
         try:
             credentials = private_json(credentials_file)
-            parsed = urllib.parse.urlsplit(url)
-            if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
-                    or parsed.path not in ('', '/') or parsed.query or parsed.fragment):
-                raise ValueError()
             if (set(credentials) != {'protocol','device_id','source_account','auth_version','token'}
                     or credentials['protocol'] != VERSION or type(credentials['auth_version']) is not int
                     or credentials['auth_version'] < 1 or not isinstance(credentials['token'], str)
@@ -55,13 +69,8 @@ class Uploader:
                 config = dict(db.execute('SELECT key,value FROM metadata'))
             if credentials['device_id'] != config['device_id'] or credentials['source_account'] != config['source_account']:
                 raise CollectionError('credentials_mismatch', '凭据与当前采集设备或源账号不匹配')
-            ca = Path(ca_file).read_bytes()
-            ssl.create_default_context(cadata=ca.decode('ascii'))
-            ca_name = 'cloud-ca-' + hashlib.sha256(ca).hexdigest() + '.pem'
-            ca_path = self.collector.root / ca_name
-            if not ca_path.exists():
-                private_write(ca_path, ca)
-            configuration = dict(credentials=credentials, url=url.rstrip('/'), ca=ca_name)
+            endpoint = prepare_endpoint(self.collector.root, url, ca_file)
+            configuration = dict(credentials=credentials, **endpoint)
             tmp = self.collector.root / ('cloud-' + os.urandom(12).hex() + '.tmp')
             private_write(tmp, encode(configuration))
             os.replace(tmp, self.collector.root / 'cloud.json')
@@ -94,7 +103,7 @@ class Uploader:
                 raw = exc.read(4096)
             try:
                 remote = json.loads(raw).get('error')
-                if remote in {'authorization_mismatch','authorization_revoked','binding_forbidden','identity_conflict','source_order_conflict'}:
+                if remote in {'authorization_mismatch','authorization_revoked','binding_forbidden','identity_conflict','source_order_conflict','account_requires_handover','enrollment_code_unavailable','enrollment_conflict','device_identity_conflict','user_disabled'}:
                     code = remote
             except (ValueError, AttributeError):
                 pass

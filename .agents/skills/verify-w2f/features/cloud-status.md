@@ -1,6 +1,6 @@
 # Cloud management status
 
-The management page shows service readiness, the running environment and build, and the notice that text upload/query is available, provisioning uses restricted commands, and Feishu delivery is pending. That last notice is stale product copy: cloud text delivery is implemented and has its own [delivery proof](cloud-delivery.md). A status-page pass does not resolve this product gap.
+The management page shows service readiness, the running environment and build, and a link to user/device onboarding. Its notice states that users and devices can enroll through the backend; group binding and Feishu text delivery still use restricted commands and delivery defaults to paused. Text delivery has its own [delivery proof](cloud-delivery.md); user mutations have their own [enrollment proof](enrollment.md).
 
 ## Sub-features
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import base64
 from datetime import datetime, timezone
 import hashlib
@@ -38,7 +39,7 @@ def fingerprint():
     names = ("cloud/app.py", "cloud/__init__.py", "cloud/Dockerfile", "cloud/runtime.py",
              "cloud/constraints.txt", "requirements-cloud.txt", "deploy/v040/compose.yaml",
              "deploy/v040/Caddyfile", ".agents/skills/verify-w2f/scripts/control.py")
-    names = sorted(set(names) | {str(p.relative_to(ROOT)) for folder in ('cloud', 'client', 'w2f_protocol') for p in (ROOT / folder).glob('*.py')} | {'.dockerignore', 'qa/isolation.py', '.agents/skills/verify-w2f/scripts/e2e.py', '.agents/skills/verify-w2f/scripts/delivery.py', '.agents/skills/verify-w2f/scripts/feishu_fixture.py', '.agents/skills/verify-w2f/scripts/message_fixture.py'})
+    names = sorted(set(names) | {str(p.relative_to(ROOT)) for folder in ('cloud', 'client', 'w2f_protocol') for p in (ROOT / folder).glob('*.py')} | {'.dockerignore', 'qa/isolation.py', '.agents/skills/verify-w2f/scripts/e2e.py', '.agents/skills/verify-w2f/scripts/delivery.py', '.agents/skills/verify-w2f/scripts/feishu_fixture.py', '.agents/skills/verify-w2f/scripts/message_fixture.py', '.agents/skills/verify-w2f/scripts/enrollment.py'})
     return {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in names}
 
 
@@ -194,6 +195,37 @@ def doctor(path):
     return report
 
 
+@contextmanager
+def browser_context(run, data):
+    doctor(run)
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    from playwright.sync_api import sync_playwright
+    state = run / "runtime/state"
+    cert = x509.load_pem_x509_certificate((state / "tls/server.crt").read_bytes())
+    spki = cert.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    pin = base64.b64encode(hashlib.sha256(spki).digest()).decode()
+    os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(BASE / "browsers"))
+    os.environ["PLAYWRIGHT_SKIP_BROWSER_GC"] = "1"
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(args=["--ignore-certificate-errors-spki-list=" + pin])
+        try:
+            context = browser.new_context(http_credentials={"username":"admin",
+                "password":(state / "secrets/admin_password").read_text().strip()})
+            unexpected = []
+            def local_only(route):
+                if route.request.url.startswith(data["url"] + "/"):
+                    route.continue_()
+                else:
+                    unexpected.append(route.request.url)
+                    route.abort()
+            context.route("**/*", local_only)
+            yield context, unexpected
+            assert not unexpected, "Unexpected browser network destination"
+        finally:
+            browser.close()
+
+
 def drive(path, feature):
     run, data = owned(path)
     doctor(run)
@@ -211,48 +243,29 @@ def drive(path, feature):
                 if expected == 401:
                     assert result["challenge"].startswith("Basic")
         if feature == "dashboard":
-            from cryptography import x509
-            from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-            from playwright.sync_api import sync_playwright
             state = run / "runtime/state"
-            cert = x509.load_pem_x509_certificate((state / "tls/server.crt").read_bytes())
-            spki = cert.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-            pin = base64.b64encode(hashlib.sha256(spki).digest()).decode()
-            os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(BASE / "browsers"))
-            os.environ["PLAYWRIGHT_SKIP_BROWSER_GC"] = "1"
-            with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(args=["--ignore-certificate-errors-spki-list=" + pin])
-                try:
-                    context = browser.new_context(http_credentials={
-                        "username": "admin", "password": (state / "secrets/admin_password").read_text().strip()})
-                    unexpected = []
-                    def local_only(route):
-                        if route.request.url.startswith(data["url"] + "/"):
-                            route.continue_()
-                        else:
-                            unexpected.append(route.request.url)
-                            route.abort()
-                    context.route("**/*", local_only)
-                    page = context.new_page()
-                    response = page.goto(data["url"] + "/", wait_until="networkidle")
-                    assert response.status == 200
-                    assert page.title() == "W2F 云端管理"
-                    page.get_by_role("heading", name="云端管理", exact=True).wait_for()
-                    page.get_by_role("heading", name="服务已就绪", exact=True).wait_for()
-                    text = page.locator("main").inner_text()
-                    assert "环境：v040-ci" in text and data["release"][:12] in text
-                    assert "文本采集接入已开放" in text
-                    assert not unexpected, "Unexpected browser network destination"
-                    for name in ("admin_password", "database_password"):
-                        assert (state / "secrets" / name).read_text().strip() not in text
-                    (run / "evidence/dashboard.html").write_text(page.content())
-                    (run / "evidence/dashboard.aria.txt").write_text(page.locator("main").aria_snapshot())
-                    page.screenshot(path=str(run / "evidence/dashboard.png"), full_page=True)
-                    actions.append({"action": "browser: open / with administrator Basic authentication",
-                                    "url": page.url, "main_text": text, "unexpected_requests": unexpected,
-                                    "browser_trust": "ephemeral server SPKI pin; HTTP doctor verifies full CA chain"})
-                finally:
-                    browser.close()
+            with browser_context(run, data) as (context, unexpected):
+                page = context.new_page()
+                response = page.goto(data["url"] + "/", wait_until="networkidle")
+                assert response.status == 200
+                assert page.title() == "W2F 云端管理"
+                page.get_by_role("heading", name="云端管理", exact=True).wait_for()
+                page.get_by_role("heading", name="服务已就绪", exact=True).wait_for()
+                text = page.locator("main").inner_text()
+                assert "环境：v040-ci" in text and data["release"][:12] in text
+                assert "文本采集接入已开放" in text
+                assert "用户与设备可通过后台接入" in text
+                assert "默认暂停投递" in text
+                assert page.get_by_role("link",name="试用者与设备",exact=True).get_attribute("href")=="/admin/users"
+                assert not unexpected, "Unexpected browser network destination"
+                for name in ("admin_password", "database_password"):
+                    assert (state / "secrets" / name).read_text().strip() not in text
+                (run / "evidence/dashboard.html").write_text(page.content())
+                (run / "evidence/dashboard.aria.txt").write_text(page.locator("main").aria_snapshot())
+                page.screenshot(path=str(run / "evidence/dashboard.png"), full_page=True)
+                actions.append({"action": "browser: open / with administrator Basic authentication",
+                                "url": page.url, "main_text": text, "unexpected_requests": unexpected,
+                                "browser_trust": "ephemeral server SPKI pin; HTTP doctor verifies full CA chain"})
         save(run / "evidence/result.json", {"feature": feature, "result": "passed"})
     except BaseException:
         save(run / "evidence/result.json", {"feature": feature, "result": "failed"})

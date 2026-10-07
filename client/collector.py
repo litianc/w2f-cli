@@ -130,6 +130,15 @@ class Collector:
                 raise CollectionError('reader_contract', '分页 next 未指向本页末尾消息')
         return page
 
+    def preflight(self, talker):
+        if not isinstance(talker,str) or not talker.strip():
+            raise CollectionError('configuration', '需要用于只读预检的源群标识')
+        with self.database() as db:
+            config = dict(db.execute('SELECT key,value FROM metadata'))
+        page = self._page(dict(config,page_size='1'), talker, 0)
+        return dict(contract='ordered_sync_v1',source_account=config['source_account'],
+                    through_local_id=page['through_local_id'])
+
     def enable(self, talker):
         if not talker.strip():
             raise CollectionError('configuration', '需要明确的源群标识')

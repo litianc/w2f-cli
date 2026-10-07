@@ -177,7 +177,11 @@ def lost_ack_proxy(run, data):
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
             req = urllib.request.Request(data['url'] + self.path, data=raw,
                 headers={'Authorization':self.headers['Authorization'], 'Content-Type':'application/json'})
-            with opener.open(req, timeout=15) as upstream:
+            try:
+                upstream = opener.open(req, timeout=15)
+            except urllib.error.HTTPError as error:
+                upstream = error
+            with upstream:
                 reply, status = upstream.read(), upstream.code
             if self.command == 'POST':
                 attempts.append(dict(status=status, receipt=json.loads(reply)))

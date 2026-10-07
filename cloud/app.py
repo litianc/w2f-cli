@@ -119,8 +119,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response = await call_next(request)
         response.headers.update({
             "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-            "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
-            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "same-origin" if request.url.path.startswith("/admin/") else "no-referrer",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
         })
         return response
 
@@ -153,10 +154,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 <style>body{{font:16px/1.7 system-ui;background:#f4f6f8;color:#17252e;margin:0}}
 main{{max-width:760px;margin:10vh auto;padding:32px}}section{{background:white;border-radius:16px;padding:28px;margin:24px 0}}
 small{{color:#536571}}h1{{margin:0}}.badge{{color:#216449}}</style><main>
-<small>W2F · v0.4.0 云端原型</small><h1>云端管理</h1><section>
+<small>W2F · v0.4.0 云端原型</small><nav><a href="/admin/users">试用者与设备</a></nav><h1>云端管理</h1><section>
 <h2 class="badge">{status_text}</h2><p>环境：{html.escape(settings.environment)}</p>
 <p>版本：{html.escape(settings.release[:12])}</p></section><section>
-<h2>文本采集接入已开放</h2><p>设备可上传文本并查询云端保存状态。用户、设备和绑定通过受限管理命令配置；飞书投递尚未启用。</p>
+<h2>文本采集接入已开放</h2><p>设备可上传文本并查询云端保存状态。用户与设备可通过后台接入；群绑定和飞书文本投递通过受限管理命令配置，默认暂停投递。</p>
 </section></main></html>""", status_code=200 if healthy else 503)
 
+    from cloud.admin import install
+    install(app, store, authenticate)
+    from cloud.admin_ui import install as install_ui
+    install_ui(app, store, authenticate)
     return app
