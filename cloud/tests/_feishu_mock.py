@@ -1,6 +1,9 @@
 """Local in-process HTTP mock for Feishu OpenAPI (auth, bot, directory, chats, members, messages)."""
 from __future__ import annotations
 
+from email.parser import BytesParser
+from email.policy import default as email_default
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import socket
@@ -17,14 +20,19 @@ class FeishuMockServer:
         self.apps: dict[str, str] = {}
         self.app_modes: dict[str, str] = {}
         self.chat_modes: dict[str, str] = {}
+        self.fail_once_modes: dict[str, str] = {}
         self.departments: dict[str, dict[str, dict]] = {}
         self.chats: dict[str, dict[str, dict]] = {}
         self.invalid_open_ids: set[str] = set()
         self.requests: list[dict] = []
         self.sent_messages: list[dict] = []
+        self.uploaded_images: dict[str, dict] = {}
+        self.uploaded_files: dict[str, dict] = {}
         self.receipts: dict[tuple[str, str], str] = {}
         self.created_seq = 0
         self.msg_seq = 0
+        self.image_seq = 0
+        self.file_seq = 0
 
         outer = self
 
@@ -215,8 +223,9 @@ class FeishuMockServer:
                         data=dict(items=[dict(
                             message_id=row['message_id'],
                             chat_id=row['receive_id'],
+                            parent_id=row.get('parent_message_id', ''),
                             sender=dict(id=app_id, id_type='app_id', sender_type='app'),
-                            msg_type='text',
+                            msg_type=row.get('msg_type', 'text'),
                             deleted=False,
                             body=dict(content=row['content']),
                         )]),
@@ -225,11 +234,102 @@ class FeishuMockServer:
 
                 self.reply(404, dict(code=404, msg='unknown route'))
 
+            def _parse_multipart(self, content_type: str, raw_body: bytes):
+                msg = BytesParser(policy=email_default).parsebytes(
+                    f'Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n'.encode('latin-1') + raw_body
+                )
+                fields = {}
+                files = {}
+                for part in msg.iter_parts():
+                    name = part.get_param('name', header='Content-Disposition')
+                    filename = part.get_filename()
+                    payload = part.get_payload(decode=True) or b''
+                    if filename is not None:
+                        files[name] = dict(filename=filename, content_type=part.get_content_type(), data=payload)
+                    elif name:
+                        fields[name] = payload.decode('utf-8', errors='replace')
+                return fields, files
+
             def do_POST(self):
                 parsed = urllib.parse.urlparse(self.path)
                 path = parsed.path
                 length = int(self.headers.get('Content-Length') or '0')
                 raw_body = self.rfile.read(length) if length else b'{}'
+                content_type = self.headers.get('Content-Type', '')
+
+                if path in {'/open-apis/im/v1/images', '/open-apis/im/v1/files'}:
+                    app_id = self._auth_app()
+                    if not app_id:
+                        self.reply(401, dict(code=99991671, msg='invalid token'))
+                        return
+                    if not content_type.lower().startswith('multipart/form-data'):
+                        self.reply(400, dict(code=400, msg='multipart required'))
+                        return
+                    fields, files = self._parse_multipart(content_type, raw_body)
+                    with outer._lock:
+                        outer.requests.append(dict(
+                            method='POST', path=self.path, app_id=app_id,
+                            body=dict(fields=fields, files={k: dict(filename=v['filename'], byte_size=len(v['data'])) for k, v in files.items()}),
+                        ))
+                        mode = outer.fail_once_modes.pop(f'{app_id}:{path}', None) or outer.app_modes.get(app_id, 'success')
+                    if mode in {'media_rate', 'rate'}:
+                        self.reply(429, dict(code=230020, msg='rate limited'))
+                        return
+                    if mode in {'media_503', '503'}:
+                        self.reply(503, dict(code=500, msg='upload unavailable'))
+                        return
+                    if mode in {'media_reject', 'reject'}:
+                        self.reply(400, dict(code=234001, msg='invalid media'))
+                        return
+                    if mode == 'permission_media':
+                        self.reply(400, dict(
+                            code=99991672, msg='missing im:resource',
+                            error=dict(permission_violations=[dict(subject='im:resource')]),
+                        ))
+                        return
+
+                    if path == '/open-apis/im/v1/images':
+                        if fields.get('image_type') != 'message' or 'image' not in files:
+                            self.reply(400, dict(code=234001, msg='image_type=message and image required'))
+                            return
+                        f = files['image']
+                        with outer._lock:
+                            outer.image_seq += 1
+                            image_key = f'img_verify_{outer.image_seq}'
+                            outer.uploaded_images[image_key] = dict(
+                                image_key=image_key,
+                                app_id=app_id,
+                                image_type=fields['image_type'],
+                                filename=f['filename'],
+                                content_type=f['content_type'],
+                                data=f['data'],
+                                byte_size=len(f['data']),
+                                sha256=hashlib.sha256(f['data']).hexdigest(),
+                            )
+                        self.reply(200, dict(code=0, data=dict(image_key=image_key)))
+                        return
+
+                    if not fields.get('file_type') or not fields.get('file_name') or 'file' not in files:
+                        self.reply(400, dict(code=234001, msg='file_type, file_name, and file required'))
+                        return
+                    f = files['file']
+                    with outer._lock:
+                        outer.file_seq += 1
+                        file_key = f'file_verify_{outer.file_seq}'
+                        outer.uploaded_files[file_key] = dict(
+                            file_key=file_key,
+                            app_id=app_id,
+                            file_type=fields['file_type'],
+                            file_name=fields['file_name'],
+                            filename=f['filename'],
+                            content_type=f['content_type'],
+                            data=f['data'],
+                            byte_size=len(f['data']),
+                            sha256=hashlib.sha256(f['data']).hexdigest(),
+                        )
+                    self.reply(200, dict(code=0, data=dict(file_key=file_key)))
+                    return
+
                 body = json.loads(raw_body.decode('utf-8'))
 
                 if path == '/open-apis/auth/v3/tenant_access_token/internal':
@@ -352,16 +452,29 @@ class FeishuMockServer:
                     self.reply(200, dict(code=0, data=dict(invalid_id_list=invalid, not_existed_id_list=[])))
                     return
 
-                if path == '/open-apis/im/v1/messages':
+                if path.startswith('/open-apis/im/v1/messages/') and path.endswith('/reply'):
+                    parent_id = urllib.parse.unquote(
+                        path.removeprefix('/open-apis/im/v1/messages/').removesuffix('/reply')
+                    )
                     with outer._lock:
                         outer.requests.append(dict(method='POST', path=self.path, app_id=app_id, body=body))
-                        chat_id = body.get('receive_id', '')
-                        chat_mode = outer.chat_modes.get(chat_id, 'success')
+                        parent = next(
+                            (m for m in outer.sent_messages if m['message_id'] == parent_id and m['app_id'] == app_id),
+                            None,
+                        )
+                        if not parent:
+                            self.reply(404, dict(code=230001, msg='parent message not found'))
+                            return
+                        chat_id = parent['receive_id']
+                        chat_mode = outer.fail_once_modes.pop(chat_id, None) or outer.chat_modes.get(chat_id, 'success')
                         if chat_mode == 'rate':
                             self.reply(429, dict(code=230020, msg='rate limited'))
                             return
                         if chat_mode == 'reject':
                             self.reply(400, dict(code=230002, msg='rejected'))
+                            return
+                        if chat_mode == 'server_error':
+                            self.reply(503, dict(code=500, msg='upstream error'))
                             return
                         key = (app_id, body.get('uuid', ''))
                         msg_id = outer.receipts.get(key)
@@ -369,12 +482,54 @@ class FeishuMockServer:
                             outer.msg_seq += 1
                             msg_id = f'om_verify_msg_{outer.msg_seq}'
                             outer.receipts[key] = msg_id
+                            parsed_content = json.loads(body.get('content') or '{}')
                             outer.sent_messages.append(dict(
                                 app_id=app_id,
                                 receive_id=chat_id,
+                                parent_message_id=parent_id,
                                 msg_type=body.get('msg_type'),
                                 content=body.get('content'),
-                                text=(json.loads(body.get('content') or '{}')).get('text', ''),
+                                parsed_content=parsed_content,
+                                text=parsed_content.get('text', '') if isinstance(parsed_content, dict) else '',
+                                image_key=parsed_content.get('image_key', '') if isinstance(parsed_content, dict) else '',
+                                file_key=parsed_content.get('file_key', '') if isinstance(parsed_content, dict) else '',
+                                uuid=body.get('uuid'),
+                                message_id=msg_id,
+                            ))
+                    self.reply(200, dict(code=0, data=dict(message_id=msg_id)))
+                    return
+
+                if path == '/open-apis/im/v1/messages':
+                    with outer._lock:
+                        outer.requests.append(dict(method='POST', path=self.path, app_id=app_id, body=body))
+                        chat_id = body.get('receive_id', '')
+                        chat_mode = outer.fail_once_modes.pop(chat_id, None) or outer.chat_modes.get(chat_id, 'success')
+                        if chat_mode == 'rate':
+                            self.reply(429, dict(code=230020, msg='rate limited'))
+                            return
+                        if chat_mode == 'reject':
+                            self.reply(400, dict(code=230002, msg='rejected'))
+                            return
+                        if chat_mode == 'server_error':
+                            self.reply(503, dict(code=500, msg='upstream error'))
+                            return
+                        key = (app_id, body.get('uuid', ''))
+                        msg_id = outer.receipts.get(key)
+                        if not msg_id:
+                            outer.msg_seq += 1
+                            msg_id = f'om_verify_msg_{outer.msg_seq}'
+                            outer.receipts[key] = msg_id
+                            parsed_content = json.loads(body.get('content') or '{}')
+                            outer.sent_messages.append(dict(
+                                app_id=app_id,
+                                receive_id=chat_id,
+                                parent_message_id='',
+                                msg_type=body.get('msg_type'),
+                                content=body.get('content'),
+                                parsed_content=parsed_content,
+                                text=parsed_content.get('text', '') if isinstance(parsed_content, dict) else '',
+                                image_key=parsed_content.get('image_key', '') if isinstance(parsed_content, dict) else '',
+                                file_key=parsed_content.get('file_key', '') if isinstance(parsed_content, dict) else '',
                                 uuid=body.get('uuid'),
                                 message_id=msg_id,
                             ))

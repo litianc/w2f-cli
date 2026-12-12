@@ -8,12 +8,62 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 PERMISSION_CODES = {99991672, 99991676, 99991679}
 SCOPE_TOKEN_RE = re.compile(r'\b(?:im|contact|bot|bitable|drive|docx):[a-z0-9:._-]+\b')
 _LOOPBACK_MOCK_RE = re.compile(r'http://127\.0\.0\.1:(\d{1,5})')
 _OPEN_ID_RE = re.compile(r'ou_[A-Za-z0-9_-]{1,128}')
 _CHAT_ID_RE = re.compile(r'oc_[A-Za-z0-9_]{1,128}')
+_MSG_ID_RE = re.compile(r'om_[A-Za-z0-9_-]{1,128}')
+_IMAGE_KEY_RE = re.compile(r'img_[A-Za-z0-9_-]{1,128}')
+_FILE_KEY_RE = re.compile(r'file_[A-Za-z0-9_-]{1,128}')
+
+
+def feishu_file_type(filename: str) -> str:
+    ext = Path(str(filename or '')).suffix.lower()
+    if ext == '.opus':
+        return 'opus'
+    if ext == '.mp4':
+        return 'mp4'
+    if ext == '.pdf':
+        return 'pdf'
+    if ext in {'.doc', '.docx'}:
+        return 'doc'
+    if ext in {'.xls', '.xlsx'}:
+        return 'xls'
+    if ext in {'.ppt', '.pptx'}:
+        return 'ppt'
+    return 'stream'
+
+
+def _safe_header_token(value: str, fallback: str = 'file.bin') -> str:
+    cleaned = re.sub(r'[\r\n"\x00]', '_', str(value or '')).strip()
+    return cleaned or fallback
+
+
+def _encode_multipart(fields, files):
+    boundary = f'----W2FBoundary{uuid.uuid4().hex}'
+    parts = []
+    for name, value in fields:
+        safe_name = _safe_header_token(name, 'field')
+        parts.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{safe_name}"\r\n\r\n{value}\r\n'.encode('utf-8')
+        )
+    for field_name, filename, content_type, data in files:
+        safe_field = _safe_header_token(field_name, 'file')
+        safe_file = _safe_header_token(Path(str(filename or '')).name, 'attachment.bin')
+        safe_ctype = _safe_header_token(content_type or 'application/octet-stream', 'application/octet-stream')
+        header = (
+            f'--{boundary}\r\n'
+            f'Content-Disposition: form-data; name="{safe_field}"; filename="{safe_file}"\r\n'
+            f'Content-Type: {safe_ctype}\r\n\r\n'
+        ).encode('utf-8')
+        parts.append(header)
+        parts.append(data)
+        parts.append(b'\r\n')
+    parts.append(f'--{boundary}--\r\n'.encode('utf-8'))
+    return boundary, b''.join(parts)
 
 
 def extract_missing_scopes(body, defaults=()):
@@ -181,25 +231,106 @@ class Feishu:
             raise DeliveryError('send_response_unknown' if send else 'auth_unavailable',
                                 'unknown' if send else 'retry') from None
 
-    def send(self, payload, token):
-        status,body,headers=self._request('/open-apis/im/v1/messages?receive_id_type=chat_id',payload,token)
-        code=body.get('code')
-        if 200 <= status < 300 and type(code) is int and code == 0:
-            message_id=(body.get('data') or {}).get('message_id') if isinstance(body.get('data'),dict) else None
-            if isinstance(message_id,str) and re.fullmatch(r'om_[A-Za-z0-9_-]{1,128}',message_id):
-                return message_id
-            raise DeliveryError('send_receipt_missing','unknown')
-        if status == 429 or (type(code) is int and code in {230020,99991400}):
+    def _request_multipart(self, path, fields, files, token, timeout=30):
+        boundary, body_bytes = _encode_multipart(fields, files)
+        headers = {
+            'Content-Type': f'multipart/form-data; boundary={boundary}',
+            'Authorization': 'Bearer ' + token,
+        }
+        request = urllib.request.Request(self.base_url + path, data=body_bytes, headers=headers, method='POST')
+        try:
             try:
-                delay=max(1,min(3600,int(headers.get('Retry-After','5'))))
+                response = self.opener.open(request, timeout=timeout)
+            except urllib.error.HTTPError as exc:
+                response = exc
+            with response:
+                status, resp_headers = response.code, response.headers
+                raw = response.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise ValueError()
+            body = json.loads(raw)
+            if not isinstance(body, dict):
+                raise ValueError()
+            return status, body, resp_headers
+        except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
+            raise DeliveryError('media_upload_unavailable', 'retry') from None
+
+    def _parse_upload_response(self, status, body, headers, key_name, key_pattern, default_scope):
+        code = body.get('code')
+        if 200 <= status < 300 and type(code) is int and code == 0:
+            data = body.get('data')
+            key = data.get(key_name) if isinstance(data, dict) else None
+            if isinstance(key, str) and key_pattern.fullmatch(key):
+                return key
+            raise DeliveryError('media_upload_unavailable', 'retry')
+        if status == 429 or (type(code) is int and code in {230020, 99991400}):
+            try:
+                delay = max(1, min(3600, int(headers.get('Retry-After', '5'))))
             except ValueError:
-                delay=5
-            raise DeliveryError('rate_limited','retry',delay)
-        definite_rejections={230001,230002,230006,230013,230015,230017,230018,230019,230022,230025,230027,230028,230029,230034,230035,230036,230038,230053,230054,230055,230075,232009}
+                delay = 5
+            raise DeliveryError('rate_limited', 'retry', delay)
+        if type(code) is int and code in PERMISSION_CODES:
+            raise DeliveryError(
+                'permission_denied', 'failed',
+                missing_scopes=extract_missing_scopes(body, (default_scope,)),
+                feishu_code=code,
+            )
+        if status >= 500 or status < 200 or 300 <= status < 400 or type(code) is not int:
+            raise DeliveryError('media_upload_unavailable', 'retry')
+        raise DeliveryError('media_upload_rejected', 'failed', feishu_code=code)
+
+    def upload_image(self, token, image_bytes, filename='image.png', content_type='image/png'):
+        """Upload an image to Feishu IM and return its image_key."""
+        status, body, headers = self._request_multipart(
+            '/open-apis/im/v1/images',
+            fields=[('image_type', 'message')],
+            files=[('image', filename, content_type, image_bytes)],
+            token=token,
+            timeout=30,
+        )
+        return self._parse_upload_response(status, body, headers, 'image_key', _IMAGE_KEY_RE, 'im:resource')
+
+    def upload_file(self, token, file_bytes, filename, content_type='application/octet-stream', file_type=None):
+        """Upload a file to Feishu IM and return its file_key."""
+        ftype = file_type or feishu_file_type(filename)
+        status, body, headers = self._request_multipart(
+            '/open-apis/im/v1/files',
+            fields=[('file_type', ftype), ('file_name', filename)],
+            files=[('file', filename, content_type, file_bytes)],
+            token=token,
+            timeout=60,
+        )
+        return self._parse_upload_response(status, body, headers, 'file_key', _FILE_KEY_RE, 'im:resource')
+
+    def send(self, payload, token):
+        clean_payload = {k: v for k, v in payload.items() if not str(k).startswith('_')}
+        reply_to = clean_payload.pop('reply_to_message_id', None)
+        if reply_to is not None:
+            if not isinstance(reply_to, str) or not _MSG_ID_RE.fullmatch(reply_to):
+                raise DeliveryError('send_rejected', 'failed')
+            path = f'/open-apis/im/v1/messages/{reply_to}/reply'
+            body_payload = {k: clean_payload[k] for k in ('msg_type', 'content', 'uuid') if k in clean_payload}
+        else:
+            path = '/open-apis/im/v1/messages?receive_id_type=chat_id'
+            body_payload = clean_payload
+        status, body, headers = self._request(path, body_payload, token)
+        code = body.get('code')
+        if 200 <= status < 300 and type(code) is int and code == 0:
+            message_id = (body.get('data') or {}).get('message_id') if isinstance(body.get('data'), dict) else None
+            if isinstance(message_id, str) and _MSG_ID_RE.fullmatch(message_id):
+                return message_id
+            raise DeliveryError('send_receipt_missing', 'unknown')
+        if status == 429 or (type(code) is int and code in {230020, 99991400}):
+            try:
+                delay = max(1, min(3600, int(headers.get('Retry-After', '5'))))
+            except ValueError:
+                delay = 5
+            raise DeliveryError('rate_limited', 'retry', delay)
+        definite_rejections = {230001, 230002, 230006, 230013, 230015, 230017, 230018, 230019, 230022, 230025, 230027, 230028, 230029, 230034, 230035, 230036, 230038, 230053, 230054, 230055, 230075, 232009}
         if status >= 500 or type(code) is not int or code not in definite_rejections or status < 200 or 300 <= status < 400:
-            raise DeliveryError('send_response_unknown','unknown')
+            raise DeliveryError('send_response_unknown', 'unknown')
         # A structured API rejection establishes only this attempt was rejected.
-        raise DeliveryError('send_rejected','failed')
+        raise DeliveryError('send_rejected', 'failed')
 
     def verify_text(self, message_id, app_id, user_id, payload):
         """Read back a persisted receipt, checking the actual sender, target and text."""

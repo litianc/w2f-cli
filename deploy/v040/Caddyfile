@@ -6,7 +6,7 @@
 https://:3040 {
     tls /etc/w2f/tls/server.crt /etc/w2f/tls/server.key
     request_body {
-        max_size 16MB
+        max_size 32MB
     }
     reverse_proxy app:8080
 }

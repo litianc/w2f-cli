@@ -3,13 +3,14 @@ import json
 
 from fastapi import Depends, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from cloud.applications import Applications
 from cloud.chats import Chats
 from cloud.contacts import Contacts
 from cloud.enrollment import Enrollment
+from cloud.media import MediaService
 from cloud.store import StoreError
 from w2f_protocol.ingest import ProtocolError
 
@@ -66,6 +67,7 @@ def install(app, store, authenticate):
     applications = Applications(store)
     contacts = Contacts(store)
     chats = Chats(store)
+    media_svc = MediaService(store)
 
     @app.get('/api/admin/users/{user_id}/apps',dependencies=[Depends(authenticate)])
     def apps(user_id: str, after: str | None = None, limit: int = 50):
@@ -253,6 +255,28 @@ def install(app, store, authenticate):
     async def toggle_binding_delivery(user_id: str, binding_id: str, request: Request):
         value = await body(request,('enabled','reason'),True)
         return jsonable_encoder(await run_in_threadpool(chats.set_binding_delivery,user_id,binding_id,**value,actor=store.settings.admin_user))
+
+    @app.get('/api/admin/users/{user_id}/messages',dependencies=[Depends(authenticate)])
+    def list_user_messages(user_id: str, binding_id: str | None = None, limit: int = 50):
+        return jsonable_encoder(media_svc.list_user_messages(user_id, binding_id, limit))
+
+    @app.get('/api/admin/users/{user_id}/media',dependencies=[Depends(authenticate)])
+    def list_user_media(user_id: str, event_id: str | None = None, status: str | None = None, limit: int = 50):
+        return jsonable_encoder(media_svc.list_user_media(user_id, event_id, status, limit))
+
+    @app.get('/api/admin/users/{user_id}/media/{media_id}/content',dependencies=[Depends(authenticate)])
+    def get_user_media_content(user_id: str, media_id: str):
+        from cloud.app import content_disposition_attachment
+        data, content_type, filename = media_svc.get_user_media_content(user_id, media_id)
+        return Response(
+            content=data,
+            media_type=content_type,
+            headers={'Content-Disposition': content_disposition_attachment(filename)},
+        )
+
+    @app.get('/api/admin/users/{user_id}/media-jobs',dependencies=[Depends(authenticate)])
+    def list_user_media_jobs(user_id: str, status: str | None = None, limit: int = 50):
+        return jsonable_encoder(media_svc.list_user_media_jobs(user_id, status, limit))
 
     @app.post('/api/v1/enrollments')
     async def register(request: Request):

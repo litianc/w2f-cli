@@ -254,6 +254,22 @@ def resolve_sender_for_delivery(db, user_id, source_account, message, binding_id
     return raw_nickname
 
 
+def resolve_sender_name_readonly(db, user_id, source_account, sender_wxid, raw_nickname):
+    """Resolve confirmed display name without creating pending_senders rows (for quote fallbacks)."""
+    clean_nick = _safe_short_text(raw_nickname or '') or '未知发言人'
+    if not db.execute("SELECT to_regclass('public.w2f_contacts') AS name").fetchone()['name']:
+        return clean_nick
+    if not is_valid_wechat_sender_id(sender_wxid):
+        return clean_nick
+    mapped = _active_wechat_mapping(db, user_id, _safe_short_text(source_account or ''), sender_wxid.strip())
+    if not mapped:
+        return clean_nick
+    confirmed = str(mapped['confirmed_name'])
+    if mapped['member_type'] == 'external':
+        return _safe_short_text(f'{confirmed}[外部]')
+    return _safe_short_text(confirmed)
+
+
 class Contacts:
     """Per-user contacts, WeChat/Feishu identity mappings, and pending sender queue."""
 

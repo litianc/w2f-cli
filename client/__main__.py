@@ -24,6 +24,7 @@ def main():
     enable.add_argument('--talker', required=True)
     collect = sub.add_parser('collect', help='执行一轮有界快照采集，不发送飞书或上传云端')
     collect.add_argument('--defer-unsupported', action='store_true', help='显式保留非文本源记录到本地待支持队列，继续采集文本；不上传附件或伪造确认')
+    collect.add_argument('--text-only', action='store_true', help='严格仅采集普通文本；遇到非文本消息保留采集位置')
     collect.add_argument('--talker', action='append', help='只采集指定的已启用群，可重复')
     sub.add_parser('status')
     pending = sub.add_parser('pending')
@@ -56,7 +57,7 @@ def main():
         elif a.command in {'pending','deferred'}:
             result = getattr(collector,a.command)(a.after, a.limit)
         elif a.command == 'collect':
-            result = collector.collect(a.defer_unsupported,a.talker)
+            result = collector.collect(a.defer_unsupported, a.talker, text_only=a.text_only)
         elif a.command == 'connect':
             result = Uploader(collector).connect(a.credentials_file, a.url, a.ca_file)
         elif a.command in {'upload', 'retained', 'prune'}:

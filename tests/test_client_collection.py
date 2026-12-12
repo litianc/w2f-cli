@@ -149,10 +149,16 @@ class ClientCollection(unittest.TestCase):
         rows = self.rows(3)
         rows[-1]['kind_name'] = 'image'
         self.source.write_text(json.dumps(rows), encoding='utf-8')
-        media = self.command('collect', ok=False)
-        self.assertEqual(media['streams'][0]['error_code'], 'unsupported_message')
-        self.assertEqual(media['streams'][0]['read_cursor'], 2)
-        self.assertEqual(media['pending_count'], 2)
+        text_only_media = self.command('collect', '--text-only', ok=False)
+        self.assertEqual(text_only_media['streams'][0]['error_code'], 'unsupported_message')
+        self.assertEqual(text_only_media['streams'][0]['read_cursor'], 2)
+        self.assertEqual(text_only_media['pending_count'], 2)
+        rows[-1]['kind_name'] = 'unknown_unsupported_kind'
+        self.source.write_text(json.dumps(rows), encoding='utf-8')
+        unknown = self.command('collect', ok=False)
+        self.assertEqual(unknown['streams'][0]['error_code'], 'unsupported_message')
+        self.assertEqual(unknown['streams'][0]['read_cursor'], 2)
+        self.assertEqual(unknown['pending_count'], 2)
 
     def test_explicit_text_observation_preserves_nontext_and_continues_after_it(self):
         self.initialize(page_size=2)

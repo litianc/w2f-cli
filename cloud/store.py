@@ -88,6 +88,8 @@ class Store:
             migrate_contacts(db)
             from cloud.chats import migrate as migrate_chats
             migrate_chats(db)
+            from cloud.media import migrate as migrate_media
+            migrate_media(db)
 
     def provision(self, spec):
         if not isinstance(spec, dict) or set(spec) != {'user_id', 'device_id', 'source_account', 'bindings'}:
@@ -144,19 +146,27 @@ class Store:
                 if old:
                     if old['user_id'] != d['user_id'] or old['binding_id'] != b['id'] or old['payload_hash'] != payload_hash:
                         raise StoreError('identity_conflict', 409)
+                    from cloud.media import media_receipt_state
+                    receipt_state, pending_parts = media_receipt_state(db, d['user_id'], event['event_id'])
                 else:
                     if event['sequence'] <= b['last_sequence'] or message['local_id'] <= b['last_local_id']:
                         raise StoreError('source_order_conflict', 409)
                     db.execute('''INSERT INTO w2f_messages(event_id,user_id,binding_id,stream_id,sequence,local_id,payload_hash,message)
                         VALUES(%s,%s,%s,%s,%s,%s,%s,%s)''', (event['event_id'],d['user_id'],b['id'],event['stream_id'],
                         event['sequence'],message['local_id'],payload_hash,Jsonb(message)))
-                    db.execute('INSERT INTO w2f_delivery_jobs(event_id,binding_id) VALUES(%s,%s)', (event['event_id'],b['id']))
+                    from cloud.media import record_ingested_media
+                    receipt_state, pending_parts = record_ingested_media(db, d['user_id'], b['id'], event['event_id'], message)
+                    db.execute('INSERT INTO w2f_delivery_jobs(event_id,binding_id,state) VALUES(%s,%s,%s)',
+                               (event['event_id'], b['id'], 'awaiting_media' if receipt_state == 'awaiting_media' else 'pending'))
                     db.execute('UPDATE w2f_bindings SET last_sequence=%s,last_local_id=%s WHERE id=%s',
                                (event['sequence'],message['local_id'],b['id']))
                     from cloud.contacts import record_ingested_sender
                     record_ingested_sender(db, d['user_id'], d['source_account'], b['id'], event['event_id'], message)
-                receipts.append(dict(event_id=event['event_id'], payload_hash=payload_hash,
-                                     binding_id=str(b['id']), state='stored'))
+                receipt = dict(event_id=event['event_id'], payload_hash=payload_hash,
+                               binding_id=str(b['id']), state=receipt_state)
+                if pending_parts:
+                    receipt['pending_parts'] = pending_parts
+                receipts.append(receipt)
         return dict(protocol=VERSION, generation=generation, receipts=receipts)
 
     def session(self, token):
@@ -177,6 +187,21 @@ class Store:
                 (event_id,user) if user is not None else (event_id,)).fetchone()
             if not row:
                 raise StoreError('not_found', 404)
+            from cloud.media import media_schema_ready
+            if media_schema_ready(db):
+                atts = [dict(r) for r in db.execute(
+                    '''SELECT media_id,user_id,binding_id,event_id,part_index,kind,filename,
+                              content_type,byte_size,sha256,thumbnail_only,status,reason,
+                              feishu_resource_key,created_at,uploaded_at,updated_at
+                       FROM w2f_media_attachments WHERE event_id=%s ORDER BY part_index''',
+                    (event_id,),
+                ).fetchall()]
+                jobs = [dict(r) for r in db.execute(
+                    'SELECT * FROM w2f_media_jobs WHERE event_id=%s ORDER BY part_index',
+                    (event_id,),
+                ).fetchall()]
+                receive_state = 'awaiting_media' if any(a['status'] == 'awaiting_upload' for a in atts) else 'stored'
+                return {**row, 'receive_state': receive_state, 'attachments': atts, 'media_jobs': jobs}
         return {**row, 'receive_state':'stored'}
 
     def show(self, kind, value):

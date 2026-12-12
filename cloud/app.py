@@ -7,17 +7,25 @@ import os
 from pathlib import Path
 import secrets
 import tempfile
+import urllib.parse
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from starlette.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 import psycopg
 import json
 
+from cloud.media import MediaService, get_max_media_bytes
 from cloud.store import Store, StoreError
 from w2f_protocol.ingest import MAX_BODY, ProtocolError
+
+
+def content_disposition_attachment(filename: str) -> str:
+    ascii_name = filename.encode('ascii', 'ignore').decode('ascii').strip(' ."') or 'attachment.bin'
+    encoded = urllib.parse.quote(filename, safe='')
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"
 
 
 @dataclass(frozen=True)
@@ -68,6 +76,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="W2F cloud", docs_url=None, redoc_url=None, openapi_url=None)
     basic = HTTPBasic()
     store = Store(settings)
+    media_svc = MediaService(store)
 
     def device_token(request: Request):
         authorization = request.headers.get('authorization', '')
@@ -110,6 +119,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get('/api/v1/messages/{event_id}')
     def message(event_id: str, token=Depends(device_token)):
         return jsonable_encoder(store.message(event_id, token))
+
+    @app.put('/api/v1/events/{event_id}/media/{part_index}')
+    async def upload_media(event_id: str, part_index: int, request: Request, token=Depends(device_token)):
+        limit = get_max_media_bytes()
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > limit:
+                return JSONResponse({'error': 'media_too_large'}, status_code=413)
+        return jsonable_encoder(await run_in_threadpool(
+            media_svc.upload_attachment,
+            token,
+            event_id,
+            part_index,
+            bytes(raw),
+            request.headers.get('x-w2f-sha256'),
+            request.headers.get('x-w2f-device-id'),
+            request.headers.get('x-w2f-auth-version'),
+        ))
+
+    @app.get('/api/v1/media/{media_id}')
+    def get_device_media(media_id: str, token=Depends(device_token)):
+        return jsonable_encoder(media_svc.get_device_media(token, media_id))
+
+    @app.get('/api/v1/media/{media_id}/content')
+    def get_device_media_content(media_id: str, token=Depends(device_token)):
+        data, content_type, filename = media_svc.get_device_media_content(token, media_id)
+        return Response(
+            content=data,
+            media_type=content_type,
+            headers={'Content-Disposition': content_disposition_attachment(filename)},
+        )
 
     def authenticate(credentials: HTTPBasicCredentials = Depends(basic)) -> None:
         user_ok = secrets.compare_digest(credentials.username.encode(), settings.admin_user.encode())

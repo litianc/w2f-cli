@@ -17,6 +17,7 @@ from cloud.store import Store
 _BOOL_COLS = frozenset({
     'singleton', 'enabled', 'delivery_enabled', 'user_enabled', 'removed',
     'secret_configured', 'revoked', 'unexpired', 'active', 'owned', 'archived',
+    'thumbnail_only',
 })
 _JSON_COLS = frozenset({
     'message', 'checks', 'payload', 'member_open_ids', 'member_contact_ids',

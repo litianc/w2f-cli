@@ -1,12 +1,15 @@
-"""Text intake v1: explicit event receipts, canonical identity and bounded requests."""
+"""Text and rich-media intake v1: explicit event receipts, canonical identity and bounded requests."""
 import hashlib
 import json
 import uuid
+
+from w2f_protocol.media import SUPPORTED_KINDS, validate_rich_fields
 
 VERSION = 'w2f-text-ingest-v1'
 MAX_BODY = 2 * 1024 * 1024
 MAX_EVENT = 256 * 1024
 MAX_BATCH = 100
+_RICH_MARKER_KEYS = ('event_type', 'attachments', 'link', 'reply', 'placeholder', 'local_paths', 'resources')
 
 
 class ProtocolError(ValueError):
@@ -49,10 +52,25 @@ def validate_event(event):
     message = event['message']
     if (not integer(event['sequence'], 1) or not isinstance(message, dict)
             or not integer(message.get('local_id'), 1) or not integer(message.get('create_time'))
-            or not text(message.get('talker')) or message.get('kind_name') != 'text'
-            or type(message.get('local_type')) is not int or message['local_type'] != 1
-            or not isinstance(message.get('text'), str)):
-        raise ProtocolError('Invalid ordinary text event')
+            or not text(message.get('talker'))
+            or message.get('kind_name') not in SUPPORTED_KINDS
+            or type(message.get('local_type')) is not int):
+        raise ProtocolError('Invalid event payload')
+    is_legacy_text = (
+        message.get('kind_name') == 'text'
+        and message['local_type'] == 1
+        and not any(k in message for k in _RICH_MARKER_KEYS)
+    )
+    if is_legacy_text:
+        if not isinstance(message.get('text'), str):
+            raise ProtocolError('Invalid ordinary text event')
+    else:
+        if 'text' in message and message['text'] is not None and not isinstance(message['text'], str):
+            raise ProtocolError('Invalid text field')
+        try:
+            validate_rich_fields(message)
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from None
     if len(encode(event)) > MAX_EVENT:
         raise ProtocolError('Event too large')
     # PostgreSQL JSONB cannot store NUL in strings, including optional reader metadata.

@@ -85,6 +85,8 @@ services:
     secrets:
     - database_password
     - feishu_apps
+    volumes:
+    - media:/var/lib/w2f:ro
     read_only: true
     tmpfs:
     - /tmp
