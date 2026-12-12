@@ -5,6 +5,7 @@ import sqlite3
 import sys
 
 from .collector import CollectionError, Collector
+from .mac_service import register_mac_subparser, run_mac_command
 from .upload import Uploader
 
 
@@ -13,7 +14,7 @@ def main():
         if hasattr(pipe, 'reconfigure'):
             pipe.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description='v0.4.0 文本采集与端云上传')
-    parser.add_argument('--state-dir', required=True)
+    parser.add_argument('--state-dir')
     sub = parser.add_subparsers(dest='command', required=True)
     init = sub.add_parser('init')
     init.add_argument('--reader', required=True)
@@ -43,7 +44,12 @@ def main():
     for option in ('reader','account','probe-talker','url','ca-file'):
         register.add_argument('--'+option,required=True)
     register.add_argument('--code-file',help='私有 JSON 文件，只有 code 字段；省略时隐藏输入')
+    register_mac_subparser(sub)
     a = parser.parse_args()
+    if a.command == 'mac':
+        return run_mac_command(a)
+    if not a.state_dir:
+        parser.error('the following arguments are required: --state-dir')
     try:
         collector = Collector(a.state_dir)
         if a.command == 'enroll':
