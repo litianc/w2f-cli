@@ -102,16 +102,30 @@ class ReceiptProof(unittest.TestCase):
             recipient.renderer_matches('0' * 40)
 
     def test_pinned_older_renderer_remains_exact_despite_application_lifecycle_changes(self):
-        recipient.renderer_matches('59b47aad27780ce76a8b9075794f7f2a4dddba93')
-        # A changed format inside payload creation must still block reception proof.
-        real=recipient.bounded_run
-        def changed(args,**kwargs):
-            result=real(args,**kwargs)
-            if args[-1].endswith(':cloud/delivery.py'):
-                result.stdout=result.stdout.replace("'未知发言人'","'different-rendering'")
-            return result
-        with patch.object(recipient,'bounded_run',side_effect=changed),self.assertRaises(recipient.ProofError):
+        # Pre-Slice-1 commits used raw sender nickname directly and must now be rejected.
+        with self.assertRaises(recipient.ProofError):
             recipient.renderer_matches('59b47aad27780ce76a8b9075794f7f2a4dddba93')
+        head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=recipient.ROOT, text=True).strip()
+        real = recipient.bounded_run
+
+        def lifecycle_only(args, **kwargs):
+            result = real(args, **kwargs)
+            if args[-1].endswith(':cloud/delivery.py'):
+                result.stdout = result.stdout.replace("COALESCE(pause_reason,'manual')", "COALESCE(pause_reason,'other')")
+            return result
+
+        with patch.object(recipient, 'bounded_run', side_effect=lifecycle_only):
+            recipient.renderer_matches(head)
+
+        # A changed format inside payload creation must still block reception proof.
+        def changed(args, **kwargs):
+            result = real(args, **kwargs)
+            if args[-1].endswith(':cloud/delivery.py'):
+                result.stdout = result.stdout.replace('resolve_sender_for_delivery', 'other_resolver')
+            return result
+
+        with patch.object(recipient, 'bounded_run', side_effect=changed), self.assertRaises(recipient.ProofError):
+            recipient.renderer_matches(head)
 
 
 class CliBoundary(unittest.TestCase):

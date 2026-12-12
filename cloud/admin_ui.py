@@ -26,12 +26,15 @@ def shell(content, title='试用者与设备'):
 <style>body{{font:15px/1.6 system-ui;color:#17252e;background:#f4f6f8;margin:0}}
 main{{max-width:1100px;margin:40px auto;padding:24px}}nav{{display:flex;gap:24px}}
 a{{color:#2359a3}}section{{background:white;border-radius:12px;padding:24px;margin:20px 0}}
-label{{display:block;margin:12px 0}}input{{padding:8px;max-width:100%;box-sizing:border-box}}
+label{{display:block;margin:12px 0}}input,select,textarea{{padding:8px;max-width:100%;box-sizing:border-box}}
 button{{padding:8px 16px;cursor:pointer}}table{{border-collapse:collapse;width:100%}}
 th,td{{padding:10px;text-align:left;border-bottom:1px solid #e5eaf0;vertical-align:top;overflow-wrap:anywhere}}
 small{{color:#536571}}.mono{{font-family:monospace;overflow-wrap:anywhere}}.danger{{color:#a52a2a}}
+.badge{{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;background:#eaf1fb;color:#1f4e8c}}
+.badge-ext{{background:#fff2e5;color:#9a4d00}}.badge-ok{{background:#e6f4ea;color:#1e6a34}}.badge-warn{{background:#fce8e6;color:#a52a2a}}
+.inline-form{{display:inline-block;margin:4px 8px 4px 0}}.grid{{display:flex;flex-wrap:wrap;gap:12px;align-items:end}}
 </style><main><small>W2F · v0.4.0 云端原型</small><nav aria-label="管理导航">
-<a href="/">运行概览</a><a href="/admin/users">试用者与设备</a><a href="/admin/apps">飞书应用</a></nav>
+<a href="/">运行概览</a><a href="/admin/users">试用者与设备</a><a href="/admin/apps">飞书应用</a><a href="/admin/contacts">人员与联系人</a><a href="/admin/chats">建群与绑定</a></nav>
 <h1>{esc(title)}</h1>{content}</main></html>'''
 
 
@@ -70,6 +73,20 @@ async def read_form(request, csrf):
     return value
 
 
+async def read_multi_form(request, csrf, multi_keys=frozenset(), max_fields=128):
+    check_origin(request)
+    if request.headers.get('content-type','').split(';')[0]!='application/x-www-form-urlencoded':
+        raise ProtocolError('Form required')
+    raw=await read_body(request)
+    values=urllib.parse.parse_qs(raw.decode('utf-8'),keep_blank_values=True,max_num_fields=max_fields)
+    if any(len(v)!=1 for k,v in values.items() if k not in multi_keys):
+        raise ProtocolError('Duplicate fields')
+    value={k:(v if k in multi_keys else v[0]) for k,v in values.items()}
+    if not secrets.compare_digest(value.pop('csrf','').encode(),csrf.encode()):
+        raise StoreError('form_expired')
+    return value
+
+
 def install(app, store, authenticate):
     service = Enrollment(store)
     actor = store.settings.admin_user
@@ -94,7 +111,11 @@ def install(app, store, authenticate):
         history = service.history(user_id,audit_after)
         content = f'<section><h2>{esc(u["display_name"] or u["id"])}</h2><p class="mono">用户标识：{esc(user_id)}</p>'
         content += f'<p>接入授权：{"可接入" if u["enabled"] else "已停用"}</p>'
-        content += f'<p><a href="/admin/users/{esc(user_id)}/apps">管理飞书应用</a></p>'
+        content += (
+            f'<p><a href="/admin/users/{esc(user_id)}/apps">管理飞书应用</a>'
+            f' · <a href="/admin/users/{esc(user_id)}/contacts">管理联系人与实名</a>'
+            f' · <a href="/admin/users/{esc(user_id)}/chats">建群与群绑定</a></p>'
+        )
         if u['enabled']:
             content += form(csrf,'disable_user',dict(user_id=user_id),reason('停用试用者原因')+
                             '<button class="danger">停用试用者</button>')
@@ -127,8 +148,22 @@ def install(app, store, authenticate):
         content += '<p>登记使用设备自己的凭据。飞书应用 Secret 由管理员在云端另行配置。</p>'
         content += '<p>已有账号的再次登记须通过换机核对；停用设备保留原记录与本地数据。</p></section>'
         content += '<section><h2>操作记录</h2><table><thead><tr><th>操作</th><th>操作者</th><th>原因</th><th>时间</th></tr></thead><tbody>'
-        names = dict(user_created='建立试用者',code_created='签发接入码',code_revoked='撤销接入码',
-                     device_enrolled='设备登记',device_disabled='停用设备',user_disabled='停用试用者')
+        names = dict(
+            user_created='建立试用者',code_created='签发接入码',code_revoked='撤销接入码',
+            device_enrolled='设备登记',device_disabled='停用设备',user_disabled='停用试用者',
+            application_created='登记飞书应用',application_credentials_updated='更新应用凭据',
+            application_enabled='启用飞书应用',application_disabled='停用飞书应用',
+            application_removed='移除飞书应用',application_checked='检查应用权限',
+            contact_created='新建联系人',contact_updated='更新联系人',
+            contact_archived='归档联系人',contact_restored='恢复联系人',
+            contact_wechat_linked='关联微信身份',contact_wechat_unlinked='解绑微信身份',
+            contact_feishu_linked='关联飞书身份',contact_feishu_unlinked='解绑飞书身份',
+            pending_sender_confirmed='确认待处理发言人',pending_sender_ignored='忽略待处理发言人',
+            chat_created='创建飞书群',chat_creation_failed='建群被拒绝',
+            chat_creation_needs_reconcile='建群结果待核对',chat_creation_reconciled='核对确认建群结果',
+            chat_members_added='批量拉入群成员',binding_configured='配置群绑定',
+            binding_delivery_enabled='启用飞书投递',binding_delivery_paused='暂停飞书投递',
+        )
         content += ''.join(f'<tr><td>{esc(names.get(a["action"],a["action"]))}</td><td>{esc(a["actor"])}</td>'
             f'<td>{esc(a["reason"])}</td><td>{esc(a["created_at"])}</td></tr>' for a in history['audit'])
         content += '</tbody></table>'

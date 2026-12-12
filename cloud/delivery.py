@@ -80,7 +80,7 @@ class Delivery:
         return self.status(binding)
 
     def _binding(self,db,binding):
-        return db.execute('''SELECT b.*,d.user_id,(b.enabled AND d.enabled AND u.enabled AND
+        return db.execute('''SELECT b.*,d.user_id,d.source_account,(b.enabled AND d.enabled AND u.enabled AND
             (a.id IS NULL OR (a.enabled AND NOT a.removed AND a.user_id=d.user_id))) AS active
             FROM w2f_bindings b JOIN w2f_devices d ON d.id=b.device_id JOIN w2f_users u ON u.id=d.user_id
             LEFT JOIN w2f_applications a ON a.app_id=b.target_app_id
@@ -115,7 +115,11 @@ class Delivery:
             existing=db.execute('SELECT 1 FROM w2f_delivery_parts WHERE event_id=%s',(job['event_id'],)).fetchone()
             if not existing:
                 row=job['message']
-                name=str(row.get('sender') or '未知发言人')[:256]
+                from cloud.contacts import resolve_sender_for_delivery
+                name=resolve_sender_for_delivery(
+                    db, b['user_id'], b['source_account'], row,
+                    binding_id=b['id'], event_id=job['event_id'],
+                )
                 for index,part in enumerate(attributed_text(name,row['text'])):
                     request_id=uuid.uuid4()
                     payload=dict(receive_id=b['target_chat_id'],msg_type='text',content=json.dumps({'text':part},ensure_ascii=False),uuid=str(request_id))

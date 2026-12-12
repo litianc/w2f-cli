@@ -3,10 +3,13 @@ import json
 
 from fastapi import Depends, Request
 from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from cloud.enrollment import Enrollment
 from cloud.applications import Applications
+from cloud.chats import Chats
+from cloud.contacts import Contacts
+from cloud.enrollment import Enrollment
 from cloud.store import StoreError
 from w2f_protocol.ingest import ProtocolError
 
@@ -41,9 +44,28 @@ async def body(request, keys, administrator=False):
     return value
 
 
+async def body_with_optional(request, required_keys, optional_keys=(), administrator=False):
+    if administrator:
+        check_origin(request)
+    if request.headers.get('content-type','').split(';')[0] != 'application/json':
+        raise ProtocolError('JSON required')
+    raw = await read_body(request)
+    try:
+        value = json.loads(raw)
+    except (ValueError,UnicodeError,RecursionError):
+        raise ProtocolError('Invalid JSON') from None
+    required = set(required_keys)
+    allowed = required | set(optional_keys)
+    if not isinstance(value,dict) or not required <= set(value) or not set(value) <= allowed:
+        raise ProtocolError('Unexpected fields')
+    return value
+
+
 def install(app, store, authenticate):
     enrollment = Enrollment(store)
     applications = Applications(store)
+    contacts = Contacts(store)
+    chats = Chats(store)
 
     @app.get('/api/admin/users/{user_id}/apps',dependencies=[Depends(authenticate)])
     def apps(user_id: str, after: str | None = None, limit: int = 50):
@@ -121,6 +143,116 @@ def install(app, store, authenticate):
     @app.get('/api/admin/users/{user_id}/audit',dependencies=[Depends(authenticate)])
     def history(user_id: str, after: int = 0, limit: int = 50):
         return jsonable_encoder(enrollment.history(user_id,after,limit))
+
+    @app.get('/api/admin/users/{user_id}/contacts',dependencies=[Depends(authenticate)])
+    def list_contacts(user_id: str, member_type: str | None = None, include_archived: bool = False,
+                      query: str | None = None, after: str | None = None, limit: int = 50):
+        return jsonable_encoder(contacts.list(user_id,member_type,include_archived,query,after,limit))
+
+    @app.post('/api/admin/users/{user_id}/contacts',dependencies=[Depends(authenticate)])
+    async def create_contact(user_id: str, request: Request):
+        value = await body_with_optional(request,('request_id','confirmed_name','member_type'),('notes',),True)
+        return jsonable_encoder(await run_in_threadpool(contacts.create,user_id,**value,actor=store.settings.admin_user))
+
+    @app.get('/api/admin/users/{user_id}/contacts/{contact_id}',dependencies=[Depends(authenticate)])
+    def get_contact(user_id: str, contact_id: str):
+        return jsonable_encoder(contacts.get(user_id,contact_id))
+
+    @app.post('/api/admin/users/{user_id}/contacts/{contact_id}',dependencies=[Depends(authenticate)])
+    async def update_contact(user_id: str, contact_id: str, request: Request):
+        value = await body_with_optional(request,('expected_revision','confirmed_name','member_type'),('notes',),True)
+        return jsonable_encoder(await run_in_threadpool(contacts.update,user_id,contact_id,**value,actor=store.settings.admin_user))
+
+    @app.post('/api/admin/users/{user_id}/contacts/{contact_id}/archive',dependencies=[Depends(authenticate)])
+    async def archive_contact(user_id: str, contact_id: str, request: Request):
+        value = await body(request,('expected_revision','archived','reason'),True)
+        return jsonable_encoder(await run_in_threadpool(contacts.archive,user_id,contact_id,**value,actor=store.settings.admin_user))
+
+    @app.post('/api/admin/users/{user_id}/contacts/{contact_id}/wechat',dependencies=[Depends(authenticate)])
+    async def link_contact_wechat(user_id: str, contact_id: str, request: Request):
+        value = await body_with_optional(request,('request_id','wechat_sender_id'),('raw_nickname','talker','source_account'),True)
+        return jsonable_encoder(await run_in_threadpool(contacts.link_wechat_identity,user_id,contact_id,**value,actor=store.settings.admin_user))
+
+    @app.post('/api/admin/users/{user_id}/contacts/{contact_id}/wechat/{identity_id}/unlink',dependencies=[Depends(authenticate)])
+    async def unlink_contact_wechat(user_id: str, contact_id: str, identity_id: str, request: Request):
+        value = await body(request,('reason',),True)
+        return jsonable_encoder(await run_in_threadpool(contacts.unlink_wechat_identity,user_id,contact_id,identity_id,**value,actor=store.settings.admin_user))
+
+    @app.post('/api/admin/users/{user_id}/contacts/{contact_id}/feishu',dependencies=[Depends(authenticate)])
+    async def link_contact_feishu(user_id: str, contact_id: str, request: Request):
+        value = await body_with_optional(request,('request_id','application_id','feishu_open_id'),('feishu_name','source'),True)
+        return jsonable_encoder(await run_in_threadpool(contacts.link_feishu_identity,user_id,contact_id,**value,actor=store.settings.admin_user))
+
+    @app.post('/api/admin/users/{user_id}/contacts/{contact_id}/feishu/{identity_id}/unlink',dependencies=[Depends(authenticate)])
+    async def unlink_contact_feishu(user_id: str, contact_id: str, identity_id: str, request: Request):
+        value = await body(request,('reason',),True)
+        return jsonable_encoder(await run_in_threadpool(contacts.unlink_feishu_identity,user_id,contact_id,identity_id,**value,actor=store.settings.admin_user))
+
+    @app.get('/api/admin/users/{user_id}/pending-senders',dependencies=[Depends(authenticate)])
+    def list_pending_senders(user_id: str, status: str = 'pending', after: str | None = None, limit: int = 50):
+        return jsonable_encoder(contacts.list_pending_senders(user_id,status,after,limit))
+
+    @app.post('/api/admin/users/{user_id}/pending-senders/{pending_id}/confirm',dependencies=[Depends(authenticate)])
+    async def confirm_pending_sender(user_id: str, pending_id: str, request: Request):
+        value = await body_with_optional(request,('request_id',),('contact_id','confirmed_name','member_type','notes'),True)
+        return jsonable_encoder(await run_in_threadpool(contacts.confirm_pending_sender,user_id,pending_id,**value,actor=store.settings.admin_user))
+
+    @app.post('/api/admin/users/{user_id}/pending-senders/{pending_id}/ignore',dependencies=[Depends(authenticate)])
+    async def ignore_pending_sender(user_id: str, pending_id: str, request: Request):
+        value = await body(request,('reason',),True)
+        return jsonable_encoder(await run_in_threadpool(contacts.ignore_pending_sender,user_id,pending_id,**value,actor=store.settings.admin_user))
+
+    @app.get('/api/admin/users/{user_id}/apps/{application_id}/directory',dependencies=[Depends(authenticate)])
+    async def directory_lookup(user_id: str, application_id: str, query: str = '', department_id: str = '0',
+                               mobile: str | None = None, email: str | None = None, limit: int = 50):
+        return jsonable_encoder(await run_in_threadpool(chats.directory_search,user_id,application_id,query,department_id,mobile,email,limit))
+
+    @app.get('/api/admin/users/{user_id}/apps/{application_id}/chats',dependencies=[Depends(authenticate)])
+    async def app_chats(user_id: str, application_id: str, query: str = '', page_token: str | None = None, page_size: int = 20):
+        return jsonable_encoder(await run_in_threadpool(chats.list_chats,user_id,application_id,query,page_token,page_size))
+
+    @app.get('/api/admin/users/{user_id}/apps/{application_id}/chats/{chat_id}',dependencies=[Depends(authenticate)])
+    async def app_chat_detail(user_id: str, application_id: str, chat_id: str):
+        return jsonable_encoder(await run_in_threadpool(chats.inspect_chat,user_id,application_id,chat_id))
+
+    @app.post('/api/admin/users/{user_id}/apps/{application_id}/chats/create',dependencies=[Depends(authenticate)])
+    async def create_app_chat(user_id: str, application_id: str, request: Request):
+        value = await body_with_optional(request,('request_id','chat_name'),('description','contact_ids','member_open_ids','owner_contact_id','owner_open_id'),True)
+        result = await run_in_threadpool(chats.create_chat,user_id,application_id,**value,actor=store.settings.admin_user)
+        return JSONResponse(jsonable_encoder(result),status_code=202 if result.get('status')=='needs_reconcile' else 200)
+
+    @app.post('/api/admin/users/{user_id}/apps/{application_id}/chats/{chat_id}/members',dependencies=[Depends(authenticate)])
+    async def add_app_chat_members(user_id: str, application_id: str, chat_id: str, request: Request):
+        value = await body_with_optional(request,(),('contact_ids','member_open_ids'),True)
+        return jsonable_encoder(await run_in_threadpool(chats.pull_members,user_id,application_id,chat_id,**value,actor=store.settings.admin_user))
+
+    @app.get('/api/admin/users/{user_id}/chat-creations',dependencies=[Depends(authenticate)])
+    def list_chat_creations(user_id: str, after: str | None = None, limit: int = 50):
+        return jsonable_encoder(chats.list_creations(user_id,after,limit))
+
+    @app.get('/api/admin/users/{user_id}/chat-creations/{creation_id}',dependencies=[Depends(authenticate)])
+    def get_chat_creation(user_id: str, creation_id: str):
+        return jsonable_encoder(chats.get_creation(user_id,creation_id))
+
+    @app.post('/api/admin/users/{user_id}/chat-creations/{creation_id}/reconcile',dependencies=[Depends(authenticate)])
+    async def reconcile_chat_creation(user_id: str, creation_id: str, request: Request):
+        value = await body(request,('chat_id','reason'),True)
+        return jsonable_encoder(await run_in_threadpool(chats.reconcile_creation,user_id,creation_id,**value,actor=store.settings.admin_user))
+
+    @app.get('/api/admin/users/{user_id}/bindings',dependencies=[Depends(authenticate)])
+    def list_bindings(user_id: str, after: str | None = None, limit: int = 50):
+        return jsonable_encoder(chats.list_bindings(user_id,after,limit))
+
+    @app.post('/api/admin/users/{user_id}/bindings',dependencies=[Depends(authenticate)])
+    async def configure_binding(user_id: str, request: Request):
+        value = await body_with_optional(request,('request_id','device_id','talker','application_id','chat_id'),
+                                         ('binding_id','stream_id','verify_target','enable_delivery'),True)
+        return jsonable_encoder(await run_in_threadpool(chats.bind_group,user_id,**value,actor=store.settings.admin_user))
+
+    @app.post('/api/admin/users/{user_id}/bindings/{binding_id}/delivery',dependencies=[Depends(authenticate)])
+    async def toggle_binding_delivery(user_id: str, binding_id: str, request: Request):
+        value = await body(request,('enabled','reason'),True)
+        return jsonable_encoder(await run_in_threadpool(chats.set_binding_delivery,user_id,binding_id,**value,actor=store.settings.admin_user))
 
     @app.post('/api/v1/enrollments')
     async def register(request: Request):

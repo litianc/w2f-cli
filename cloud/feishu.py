@@ -6,13 +6,71 @@ import re
 import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+
+PERMISSION_CODES = {99991672, 99991676, 99991679}
+SCOPE_TOKEN_RE = re.compile(r'\b(?:im|contact|bot|bitable|drive|docx):[a-z0-9:._-]+\b')
+_LOOPBACK_MOCK_RE = re.compile(r'http://127\.0\.0\.1:(\d{1,5})')
+_OPEN_ID_RE = re.compile(r'ou_[A-Za-z0-9_-]{1,128}')
+_CHAT_ID_RE = re.compile(r'oc_[A-Za-z0-9_]{1,128}')
+
+
+def extract_missing_scopes(body, defaults=()):
+    """Extract only validated Feishu scope tokens; never echo untrusted raw messages."""
+    found = []
+    if isinstance(body, dict):
+        err = body.get('error')
+        if isinstance(err, dict):
+            for item in (err.get('permission_violations') or ()):
+                cand = item.get('subject') if isinstance(item, dict) else item
+                if isinstance(cand, str):
+                    for tok in SCOPE_TOKEN_RE.findall(cand):
+                        if tok not in found:
+                            found.append(tok)
+        msg = body.get('msg')
+        if isinstance(msg, str):
+            for tok in SCOPE_TOKEN_RE.findall(msg):
+                if tok not in found:
+                    found.append(tok)
+    if not found:
+        for tok in defaults:
+            if tok not in found:
+                found.append(tok)
+    return found
+
+
+def mask_mobile(value):
+    if not isinstance(value, str):
+        return ''
+    cleaned = value.strip()
+    if not cleaned:
+        return ''
+    if len(cleaned) <= 4:
+        return '****'
+    if len(cleaned) <= 7:
+        return cleaned[:2] + '***' + cleaned[-2:]
+    return cleaned[:3] + '****' + cleaned[-4:]
+
+
+def mask_email(value):
+    if not isinstance(value, str):
+        return ''
+    cleaned = value.strip()
+    local, sep, domain = cleaned.partition('@')
+    if not sep:
+        return ''
+    prefix = local[:1] if local else ''
+    return f'{prefix}***@{domain}'
 
 
 class DeliveryError(Exception):
-    def __init__(self, code, outcome='retry', retry_after=5):
+    def __init__(self, code, outcome='retry', retry_after=5, missing_scopes=(), feishu_code=None, detail=''):
         super().__init__(code)
         self.code, self.outcome, self.retry_after = code, outcome, retry_after
+        self.missing_scopes = tuple(missing_scopes)
+        self.feishu_code = feishu_code
+        self.detail = detail
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -22,7 +80,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class Feishu:
     def __init__(self, environment, credentials_file, base_url='https://open.feishu.cn', clock=time.time, credentials_provider=None):
-        if base_url != 'https://open.feishu.cn' and not (environment == 'v040-ci' and base_url == 'http://feishu-mock:8080'):
+        loopback = _LOOPBACK_MOCK_RE.fullmatch(base_url)
+        allowed_loopback = (environment == 'v040-ci' and loopback is not None
+                            and 1024 <= int(loopback.group(1)) <= 65535)
+        if base_url != 'https://open.feishu.cn' and not (environment == 'v040-ci' and base_url == 'http://feishu-mock:8080') and not allowed_loopback:
             raise ValueError('Only official Feishu or the isolated CI fixture is supported')
         self.credentials_file = Path(credentials_file)
         self.base_url, self.clock = base_url, clock
@@ -163,3 +224,379 @@ class Feishu:
         except (KeyError,ValueError,TypeError):
             raise DeliveryError('readback_mismatch_or_unavailable','failed') from None
         return dict(message_id=message_id,verified=True)
+
+    def directory_search(self, token, query='', department_id='0', mobile=None, email=None, limit=50):
+        """Search colleague candidates via the selected owned app's tenant_access_token."""
+        limit = max(1, min(100, int(limit)))
+        clean_mobile = mobile.strip() if isinstance(mobile, str) else ''
+        clean_email = email.strip() if isinstance(email, str) else ''
+        if clean_mobile or clean_email:
+            payload = dict(include_resigned=False)
+            if clean_mobile:
+                payload['mobiles'] = [clean_mobile]
+            if clean_email:
+                payload['emails'] = [clean_email]
+            status, body, _ = self._request(
+                '/open-apis/contact/v3/users/batch_get_id?user_id_type=open_id',
+                payload, token, send=False,
+            )
+            code = body.get('code')
+            if type(code) is int and code in PERMISSION_CODES:
+                return dict(
+                    ok=False, permission_denied=True,
+                    missing_scopes=extract_missing_scopes(body, ('contact:user.id:readonly',)),
+                    actionable_message='当前应用缺少按手机号或邮箱匹配用户权限，请补充权限或直接手工填写 open_id。',
+                    candidates=[], truncated=False, manual_fallback_allowed=True,
+                )
+            if status != 200 or type(code) is not int or code != 0:
+                raise DeliveryError(
+                    'directory_lookup_failed',
+                    'retry' if status >= 500 or status == 429 else 'failed',
+                    feishu_code=code if isinstance(code, int) else None,
+                )
+            user_list = (body.get('data') or {}).get('user_list')
+            if not isinstance(user_list, list):
+                raise DeliveryError('invalid_directory_response', 'failed')
+            candidates = []
+            for item in user_list:
+                if not isinstance(item, dict):
+                    continue
+                uid = str(item.get('user_id') or item.get('open_id') or '')
+                if not _OPEN_ID_RE.fullmatch(uid):
+                    continue
+                candidates.append(dict(
+                    open_id=uid,
+                    name=str(item.get('name') or ''),
+                    en_name=str(item.get('en_name') or ''),
+                    nickname=str(item.get('nickname') or ''),
+                    department_ids=[str(d) for d in (item.get('department_ids') or [])],
+                    masked_mobile=mask_mobile(item.get('mobile') or clean_mobile),
+                    masked_email=mask_email(item.get('email') or clean_email),
+                ))
+            return dict(
+                ok=True, permission_denied=False, missing_scopes=[], actionable_message='',
+                candidates=candidates[:limit], truncated=len(candidates) > limit,
+                manual_fallback_allowed=True,
+            )
+
+        root_dept = department_id.strip() if isinstance(department_id, str) and department_id.strip() else '0'
+        queue = [root_dept]
+        seen_depts = set()
+        seen_users = {}
+        truncated = False
+        max_depts = 20
+        max_raw = 200
+        while queue and len(seen_depts) < max_depts and len(seen_users) < max_raw:
+            dept = queue.pop(0)
+            if dept in seen_depts:
+                continue
+            seen_depts.add(dept)
+            page_token = None
+            while len(seen_users) < max_raw:
+                params = {'department_id': dept, 'user_id_type': 'open_id', 'page_size': '50'}
+                if page_token:
+                    params['page_token'] = page_token
+                path = '/open-apis/contact/v3/users/find_by_department?' + urllib.parse.urlencode(params)
+                status, body, _ = self._request(path, None, token, send=False)
+                code = body.get('code')
+                if type(code) is int and code in PERMISSION_CODES:
+                    if len(seen_depts) == 1 and not seen_users:
+                        return dict(
+                            ok=False, permission_denied=True,
+                            missing_scopes=extract_missing_scopes(body, ('contact:contact.base:readonly',)),
+                            actionable_message='当前应用缺少通讯录读取权限，请在飞书开放平台补充权限，或直接手工填写内部同事 open_id。',
+                            candidates=[], truncated=False, manual_fallback_allowed=True,
+                        )
+                    truncated = True
+                    break
+                if status != 200 or type(code) is not int or code != 0:
+                    raise DeliveryError(
+                        'directory_lookup_failed',
+                        'retry' if status >= 500 or status == 429 else 'failed',
+                        feishu_code=code if isinstance(code, int) else None,
+                    )
+                data = body.get('data') or {}
+                items = data.get('items')
+                if items is None:
+                    items = []
+                if not isinstance(items, list):
+                    raise DeliveryError('invalid_directory_response', 'failed')
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    uid = str(item.get('open_id') or '')
+                    if not _OPEN_ID_RE.fullmatch(uid) or uid in seen_users:
+                        continue
+                    seen_users[uid] = dict(
+                        open_id=uid,
+                        name=str(item.get('name') or ''),
+                        en_name=str(item.get('en_name') or ''),
+                        nickname=str(item.get('nickname') or ''),
+                        department_ids=[str(d) for d in (item.get('department_ids') or [])],
+                        masked_mobile=mask_mobile(item.get('mobile')),
+                        masked_email=mask_email(item.get('email')),
+                    )
+                    if len(seen_users) >= max_raw:
+                        truncated = True
+                        break
+                if not data.get('has_more') or not data.get('page_token'):
+                    break
+                page_token = str(data['page_token'])
+            if len(seen_depts) + len(queue) < max_depts and len(seen_users) < max_raw:
+                child_path = (
+                    '/open-apis/contact/v3/departments/'
+                    + urllib.parse.quote(dept, safe='')
+                    + '/children?'
+                    + urllib.parse.urlencode({'department_id_type': 'open_department_id', 'page_size': '50'})
+                )
+                try:
+                    c_status, c_body, _ = self._request(child_path, None, token, send=False)
+                except DeliveryError:
+                    c_status, c_body = 0, {}
+                if c_status == 200 and type(c_body.get('code')) is int and c_body['code'] == 0:
+                    for item in ((c_body.get('data') or {}).get('items') or []):
+                        if isinstance(item, dict):
+                            cid = str(item.get('open_department_id') or item.get('department_id') or '')
+                            if cid and cid not in seen_depts and cid not in queue:
+                                queue.append(cid)
+                elif type(c_body.get('code')) is int and c_body['code'] in PERMISSION_CODES:
+                    truncated = True
+        if queue:
+            truncated = True
+
+        q = query.strip().lower() if isinstance(query, str) else ''
+        filtered = []
+        for cand in seen_users.values():
+            if q:
+                haystack = ' '.join((cand['name'], cand['en_name'], cand['nickname'], cand['open_id'])).lower()
+                if q not in haystack:
+                    continue
+            filtered.append(cand)
+        filtered.sort(key=lambda c: (c['name'], c['open_id']))
+        return dict(
+            ok=True, permission_denied=False, missing_scopes=[], actionable_message='',
+            candidates=filtered[:limit], truncated=truncated or len(filtered) > limit,
+            manual_fallback_allowed=True,
+        )
+
+    def list_chats(self, token, query='', page_token=None, page_size=20):
+        """List bot-visible Feishu groups using the selected owned application token."""
+        page_size = max(1, min(100, int(page_size)))
+        q = query.strip().lower() if isinstance(query, str) else ''
+
+        def fetch_page(size, cursor=None):
+            params = {'page_size': str(size)}
+            if cursor:
+                params['page_token'] = cursor
+            path = '/open-apis/im/v1/chats?' + urllib.parse.urlencode(params)
+            status, body, _ = self._request(path, None, token, send=False)
+            code = body.get('code')
+            if type(code) is int and code in PERMISSION_CODES:
+                return None, dict(
+                    ok=False, permission_denied=True,
+                    missing_scopes=extract_missing_scopes(body, ('im:chat:readonly',)),
+                    actionable_message='当前应用缺少群列表读取权限，请在飞书开放平台补充 im:chat:readonly 权限。',
+                    items=[], has_more=False, page_token=None,
+                )
+            if status != 200 or type(code) is not int or code != 0:
+                raise DeliveryError(
+                    'chat_list_failed',
+                    'retry' if status >= 500 or status == 429 else 'failed',
+                    feishu_code=code if isinstance(code, int) else None,
+                )
+            data = body.get('data')
+            if not isinstance(data, dict) or not isinstance(data.get('items'), list):
+                raise DeliveryError('invalid_chat_list_response', 'failed')
+            items = []
+            for row in data['items']:
+                if not isinstance(row, dict):
+                    continue
+                cid = str(row.get('chat_id') or '')
+                if not _CHAT_ID_RE.fullmatch(cid):
+                    continue
+                items.append(dict(
+                    chat_id=cid,
+                    name=str(row.get('name') or ''),
+                    description=str(row.get('description') or ''),
+                    owner_id=str(row.get('owner_id') or ''),
+                    external=bool(row.get('external', False)),
+                    chat_status=str(row.get('chat_status') or 'normal'),
+                ))
+            return dict(items=items, has_more=bool(data.get('has_more')), page_token=data.get('page_token')), None
+
+        if not q:
+            page, err = fetch_page(page_size, page_token)
+            if err:
+                return err
+            return dict(
+                ok=True, permission_denied=False, missing_scopes=[], actionable_message='',
+                items=page['items'], has_more=page['has_more'], page_token=page['page_token'],
+            )
+
+        matched = []
+        cursor = page_token
+        more_pages = False
+        for _ in range(5):
+            page, err = fetch_page(50, cursor)
+            if err:
+                return err
+            for item in page['items']:
+                haystack = ' '.join((item['name'], item['chat_id'], item['description'])).lower()
+                if q in haystack:
+                    matched.append(item)
+            more_pages = page['has_more'] and bool(page['page_token'])
+            if not more_pages or len(matched) > page_size:
+                break
+            cursor = page['page_token']
+        return dict(
+            ok=True, permission_denied=False, missing_scopes=[], actionable_message='',
+            items=matched[:page_size], has_more=more_pages or len(matched) > page_size, page_token=None,
+        )
+
+    def inspect_chat(self, token, chat_id):
+        """Verify target chat details and that the selected app bot is inside the chat."""
+        if not isinstance(chat_id, str) or not _CHAT_ID_RE.fullmatch(chat_id):
+            raise DeliveryError('invalid_target', 'failed')
+        status, body, _ = self._request('/open-apis/im/v1/chats/' + urllib.parse.quote(chat_id, safe=''),
+                                        None, token, send=False)
+        code = body.get('code')
+        if type(code) is int and code in PERMISSION_CODES:
+            return dict(
+                ok=False, status='permission_denied', chat_id=chat_id, bot_in_chat=False,
+                missing_scopes=extract_missing_scopes(body, ('im:chat:readonly',)),
+                actionable_message='当前应用缺少群详情读取权限（im:chat:readonly）。',
+            )
+        if status == 404 or (type(code) is int and code in {230002, 232001, 232002}):
+            return dict(
+                ok=False, status='chat_not_found', chat_id=chat_id, bot_in_chat=False,
+                missing_scopes=[], actionable_message='目标群不存在或机器人不可见。',
+            )
+        if status != 200 or type(code) is not int or code != 0:
+            raise DeliveryError(
+                'chat_inspect_failed',
+                'retry' if status >= 500 or status == 429 else 'failed',
+                feishu_code=code if isinstance(code, int) else None,
+            )
+        info = body.get('data') or {}
+        if not isinstance(info, dict):
+            info = {}
+
+        in_status, in_body, _ = self._request(
+            '/open-apis/im/v1/chats/' + urllib.parse.quote(chat_id, safe='') + '/members/is_in_chat',
+            None, token, send=False,
+        )
+        in_code = in_body.get('code')
+        if type(in_code) is int and in_code in PERMISSION_CODES:
+            return dict(
+                ok=False, status='permission_denied', chat_id=chat_id,
+                name=str(info.get('name') or ''), bot_in_chat=False,
+                missing_scopes=extract_missing_scopes(in_body, ('im:chat:readonly',)),
+                actionable_message='当前应用缺少核验机器人入群状态的权限。',
+            )
+        if in_status != 200 or type(in_code) is not int or in_code != 0:
+            raise DeliveryError(
+                'chat_inspect_failed',
+                'retry' if in_status >= 500 or in_status == 429 else 'failed',
+                feishu_code=in_code if isinstance(in_code, int) else None,
+            )
+        is_in = bool((in_body.get('data') or {}).get('is_in_chat'))
+        if not is_in:
+            return dict(
+                ok=False, status='bot_not_in_chat', chat_id=chat_id,
+                name=str(info.get('name') or ''), owner_id=str(info.get('owner_id') or ''),
+                bot_in_chat=False, missing_scopes=[],
+                actionable_message='机器人尚未加入该飞书群，无法启用投递。',
+            )
+        return dict(
+            ok=True, status='ready', chat_id=chat_id,
+            name=str(info.get('name') or ''), description=str(info.get('description') or ''),
+            owner_id=str(info.get('owner_id') or ''),
+            chat_status=str(info.get('chat_status') or 'normal'),
+            bot_in_chat=True, missing_scopes=[], actionable_message='',
+        )
+
+    def create_chat(self, token, name, member_open_ids=(), owner_open_id=None, description=''):
+        """Create a Feishu group using the selected bot identity. Ambiguous failures raise outcome='unknown'."""
+        payload = dict(name=name, chat_mode='group', chat_type='private')
+        if description:
+            payload['description'] = description
+        if owner_open_id:
+            if not _OPEN_ID_RE.fullmatch(owner_open_id):
+                raise DeliveryError('invalid_owner_open_id', 'failed')
+            payload['owner_id'] = owner_open_id
+        if member_open_ids:
+            for uid in member_open_ids:
+                if not _OPEN_ID_RE.fullmatch(uid):
+                    raise DeliveryError('invalid_member_open_id', 'failed')
+            payload['user_id_list'] = list(member_open_ids)
+
+        status, body, _ = self._request('/open-apis/im/v1/chats?user_id_type=open_id', payload, token, send=True)
+        code = body.get('code')
+        if 200 <= status < 300 and type(code) is int and code == 0:
+            data = body.get('data')
+            chat_id = data.get('chat_id') if isinstance(data, dict) else None
+            if isinstance(chat_id, str) and _CHAT_ID_RE.fullmatch(chat_id):
+                return dict(
+                    chat_id=chat_id,
+                    name=str(data.get('name') or name),
+                    owner_id=str(data.get('owner_id') or owner_open_id or ''),
+                )
+            raise DeliveryError('create_receipt_missing', 'unknown')
+        if type(code) is int and code in PERMISSION_CODES:
+            raise DeliveryError(
+                'permission_denied', 'failed',
+                missing_scopes=extract_missing_scopes(body, ('im:chat', 'im:chat:create')),
+                feishu_code=code,
+            )
+        definite_rejections = {
+            99991663, 99991668, 99991671, 10003, 10014,
+            232001, 232009, 232010, 232011, 232012, 232015,
+            232020, 232023, 232025, 232026, 232040, 232041,
+        }
+        if status >= 500 or status == 429 or type(code) is not int or code not in definite_rejections or status < 200 or 300 <= status < 400:
+            raise DeliveryError(
+                'create_response_unknown', 'unknown',
+                feishu_code=code if isinstance(code, int) else None,
+            )
+        raise DeliveryError('create_rejected', 'failed', feishu_code=code)
+
+    def add_chat_members(self, token, chat_id, member_open_ids):
+        """Pull internal members (by open_id) into a Feishu group in batches of up to 50."""
+        if not isinstance(chat_id, str) or not _CHAT_ID_RE.fullmatch(chat_id):
+            raise DeliveryError('invalid_target', 'failed')
+        ids = list(dict.fromkeys(member_open_ids))
+        for uid in ids:
+            if not isinstance(uid, str) or not _OPEN_ID_RE.fullmatch(uid):
+                raise DeliveryError('invalid_member_open_id', 'failed')
+        if not ids:
+            return dict(ok=True, status='not_requested', requested=[], invalid_id_list=[], not_existed_id_list=[])
+        invalid_all = []
+        not_existed_all = []
+        path = '/open-apis/im/v1/chats/' + urllib.parse.quote(chat_id, safe='') + '/members?member_id_type=open_id'
+        for idx in range(0, len(ids), 50):
+            batch = ids[idx:idx + 50]
+            status, body, _ = self._request(path, dict(id_list=batch), token, send=False)
+            code = body.get('code')
+            if type(code) is int and code in PERMISSION_CODES:
+                raise DeliveryError(
+                    'permission_denied', 'failed',
+                    missing_scopes=extract_missing_scopes(body, ('im:chat:update', 'im:chat:members:write_only')),
+                    feishu_code=code,
+                )
+            if status != 200 or type(code) is not int or code != 0:
+                raise DeliveryError(
+                    'add_members_failed',
+                    'retry' if status >= 500 or status == 429 else 'failed',
+                    feishu_code=code if isinstance(code, int) else None,
+                )
+            data = body.get('data') or {}
+            invalid_all.extend(str(x) for x in (data.get('invalid_id_list') or []))
+            not_existed_all.extend(str(x) for x in (data.get('not_existed_id_list') or []))
+        partial = bool(invalid_all or not_existed_all)
+        return dict(
+            ok=not partial,
+            status='partial' if partial else 'succeeded',
+            requested=ids,
+            invalid_id_list=invalid_all,
+            not_existed_id_list=not_existed_all,
+        )

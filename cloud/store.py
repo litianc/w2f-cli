@@ -39,9 +39,9 @@ CREATE INDEX w2f_messages_user ON w2f_messages(user_id,received_at);
 
 
 class StoreError(Exception):
-    def __init__(self, code, status=403):
+    def __init__(self, code, status=403, details=None):
         super().__init__(code)
-        self.code, self.status = code, status
+        self.code, self.status, self.details = code, status, details
 
 
 class Store:
@@ -84,6 +84,10 @@ class Store:
             migrate(db)
             from cloud.applications import migrate as migrate_applications
             migrate_applications(db)
+            from cloud.contacts import migrate as migrate_contacts
+            migrate_contacts(db)
+            from cloud.chats import migrate as migrate_chats
+            migrate_chats(db)
 
     def provision(self, spec):
         if not isinstance(spec, dict) or set(spec) != {'user_id', 'device_id', 'source_account', 'bindings'}:
@@ -149,6 +153,8 @@ class Store:
                     db.execute('INSERT INTO w2f_delivery_jobs(event_id,binding_id) VALUES(%s,%s)', (event['event_id'],b['id']))
                     db.execute('UPDATE w2f_bindings SET last_sequence=%s,last_local_id=%s WHERE id=%s',
                                (event['sequence'],message['local_id'],b['id']))
+                    from cloud.contacts import record_ingested_sender
+                    record_ingested_sender(db, d['user_id'], d['source_account'], b['id'], event['event_id'], message)
                 receipts.append(dict(event_id=event['event_id'], payload_hash=payload_hash,
                                      binding_id=str(b['id']), state='stored'))
         return dict(protocol=VERSION, generation=generation, receipts=receipts)
