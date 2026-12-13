@@ -516,6 +516,91 @@ class MediaAndRepliesE2ETests(unittest.TestCase):
         self.assertEqual(b_msgs[0]['parent_message_id'], '')
         self.assertIn('> 引用 陌生人：外部摘要', b_msgs[0]['text'])
 
+    def test_03b_rion_quote_kind_and_direct_ingest_e2e(self):
+        self._start_tls_server()
+        t = self._setup_tenant('quote_rion', talker='room-quote-rion@chatroom')
+        self._add_contact(t['user_id'], t['account'], 'wxid_alice', '林小满', 'internal')
+        self._add_contact(t['user_id'], t['account'], 'wxid_bob', '陈外协', 'external')
+
+        up = Uploader(t['collector'])
+        up.connect(t['creds_file'], self.https_url, self.ca_file)
+
+        # Realistic rion-wechat-cli payload: integer server_id, local_type=244813135921,
+        # kind_name='quote', and <refermsg> with empty <displayname> + <chatusr>.
+        parent_svrid = 5566778899001122334
+        quote_hit_xml = (
+            '<msg><appmsg><title>同意这个时间点</title><type>57</type>'
+            f'<refermsg><chatusr>wxid_bob</chatusr><type>1</type><createtime>3001</createtime>'
+            f'<displayname></displayname><svrid>{parent_svrid}</svrid><fromusr>wxid_bob</fromusr>'
+            '<content>下午三点同步</content></refermsg></appmsg></msg>'
+        )
+        quote_miss_xml = (
+            '<msg><appmsg><title>补录会前事项</title><type>57</type>'
+            '<refermsg><chatusr>wxid_bob</chatusr><type>1</type><createtime>2999</createtime>'
+            '<displayname></displayname><svrid>1122334455667788990</svrid><fromusr>wxid_bob</fromusr>'
+            '<content>会前确认清单</content></refermsg></appmsg></msg>'
+        )
+        rows = [
+            dict(talker=t['talker'], local_id=25, server_id=parent_svrid, sender_wxid='wxid_bob', sender='Bob',
+                 create_time=3001, local_type=1, kind_name='text', text='下午三点同步'),
+            dict(talker=t['talker'], local_id=27, server_id=5566778899001122999, sender_wxid='wxid_alice', sender='Alice',
+                 create_time=3002, local_type=244813135921, kind_name='quote', text=quote_hit_xml, content=quote_hit_xml),
+            dict(talker=t['talker'], local_id=28, server_id=5566778899001123000, sender_wxid='wxid_alice', sender='Alice',
+                 create_time=3003, local_type=244813135921, kind_name='quote', text=quote_miss_xml, content=quote_miss_xml),
+        ]
+        t['source_file'].write_text(json.dumps(rows, ensure_ascii=False), encoding='utf-8')
+        with patch.dict(os.environ, {'W2F_SYNTHETIC_SOURCE': str(t['source_file']), 'W2F_SYNTHETIC_RESOURCES': str(t['res_file'])}):
+            t['collector'].collect()
+        self.assertEqual(up.upload()['acknowledged_count'], 3)
+
+        # Also test direct /api/v1/events ingestion of un-normalized kind_name='quote'
+        direct_ev_id = str(uuid.uuid4())
+        direct_quote_xml = (
+            '<msg><appmsg><title>直传quote消息</title><type>57</type>'
+            f'<refermsg><chatusr>wxid_bob</chatusr><displayname></displayname><svrid>{parent_svrid}</svrid>'
+            '<content>下午三点同步</content></refermsg></appmsg></msg>'
+        )
+        direct_batch = dict(
+            protocol=VERSION,
+            device_id=t['device_id'],
+            source_account=t['account'],
+            auth_version=1,
+            events=[dict(
+                sequence=4,
+                event_id=direct_ev_id,
+                stream_id=t['stream_id'],
+                message=dict(
+                    talker=t['talker'],
+                    local_id=29,
+                    server_id='5566778899001123001',
+                    sender_wxid='wxid_alice',
+                    sender='Alice',
+                    create_time=3004,
+                    local_type=244813135921,
+                    kind_name='quote',
+                    text=direct_quote_xml,
+                ),
+            )],
+        )
+        direct_resp = self.client.post(
+            '/api/v1/events',
+            json=direct_batch,
+            headers={'Authorization': f'Bearer {t["token"]}'},
+        )
+        self.assertEqual(direct_resp.status_code, 200, direct_resp.text)
+
+        self._deliver_all()
+        msgs = [m for m in self.mock.sent_messages if m['receive_id'] == t['chat_id']]
+        self.assertEqual(len(msgs), 4)
+        parent_mid = msgs[0]['message_id']
+        self.assertEqual(msgs[0]['text'], '陈外协[外部]：下午三点同步')
+        self.assertEqual(msgs[1]['parent_message_id'], parent_mid)
+        self.assertEqual(msgs[1]['text'], '林小满：同意这个时间点')
+        self.assertEqual(msgs[2]['parent_message_id'], '')
+        self.assertEqual(msgs[2]['text'], '林小满：> 引用 陈外协[外部]：会前确认清单\n补录会前事项')
+        self.assertEqual(msgs[3]['parent_message_id'], parent_mid)
+        self.assertEqual(msgs[3]['text'], '林小满：直传quote消息')
+
     def test_04_links_and_best_effort_placeholders(self):
         self._start_tls_server()
         t = self._setup_tenant('links')

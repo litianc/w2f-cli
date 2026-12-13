@@ -14,7 +14,7 @@ MAX_MEDIA_BYTES = 30 * 1024 * 1024
 MAX_ATTACHMENTS_PER_EVENT = 10
 
 SUPPORTED_KINDS = frozenset({
-    'text', 'image', 'file', 'link', 'article', 'url', 'reply',
+    'text', 'image', 'file', 'link', 'article', 'url', 'reply', 'quote',
     'voice', 'audio', 'video', 'sticker', 'emoji', 'channel_video',
     'miniapp', 'forward', 'forward_chat', 'merged_forward',
     'chat_history', 'history', 'location', 'contact_card', 'card',
@@ -37,6 +37,8 @@ MEDIA_KIND_LABELS = {
     'audio': '语音',
     'sticker': '表情',
     'emoji': '表情',
+    'reply': '引用回复',
+    'quote': '引用回复',
     'channel_video': '视频号',
     'miniapp': '小程序',
     'forward': '转发聊天记录',
@@ -261,27 +263,33 @@ def parse_reply_metadata(row):
     """Extract normalized reply/quote metadata from reader fields or type-57 <refermsg> XML."""
     if not isinstance(row, dict):
         return None
-    supplied = row.get('reply')
-    if isinstance(supplied, dict):
-        local_id = supplied.get('reply_to_local_id')
-        if type(local_id) is not int or local_id < 1:
-            local_id = None
-        server_id = _clean_str(str(supplied.get('reply_to_server_id') or ''), 128)
-        sender = _clean_str(supplied.get('quoted_sender') or '', 256)
-        sender_wxid = _clean_str(supplied.get('quoted_sender_wxid') or '', 256)
-        if sender_wxid.lower().endswith('@chatroom'):
-            sender_wxid = ''
-        preview = _clean_str(supplied.get('quoted_preview') or '', 1024)
-        reply_body = _clean_str(row.get('text') or '', 8192)
-        if local_id or server_id or sender or preview:
-            return dict(
-                reply_to_local_id=local_id,
-                reply_to_server_id=server_id,
-                quoted_sender=sender or '未知发言人',
-                quoted_sender_wxid=sender_wxid,
-                quoted_preview=preview or '[原消息内容不可用]',
-                reply_body=reply_body,
-            )
+    raw_text = _clean_str(row.get('text') or '', 8192)
+    plain_text_body = '' if raw_text.startswith('<') else raw_text
+
+    for key in ('reply', 'quote'):
+        supplied = row.get(key)
+        if isinstance(supplied, dict):
+            local_id = supplied.get('reply_to_local_id')
+            if local_id is None:
+                local_id = supplied.get('local_id')
+            if type(local_id) is not int or local_id < 1:
+                local_id = None
+            server_id = _clean_str(str(supplied.get('reply_to_server_id') or supplied.get('server_id') or ''), 128)
+            sender = _clean_str(supplied.get('quoted_sender') or supplied.get('sender') or '', 256)
+            sender_wxid = _clean_str(supplied.get('quoted_sender_wxid') or supplied.get('sender_wxid') or '', 256)
+            if sender_wxid.lower().endswith('@chatroom'):
+                sender_wxid = ''
+            preview = _clean_str(supplied.get('quoted_preview') or supplied.get('content') or '', 1024)
+            reply_body = _clean_str(supplied.get('reply_body') or plain_text_body, 8192)
+            if local_id or server_id or sender or preview:
+                return dict(
+                    reply_to_local_id=local_id,
+                    reply_to_server_id=server_id,
+                    quoted_sender=sender or '未知发言人',
+                    quoted_sender_wxid=sender_wxid,
+                    quoted_preview=preview or '[原消息内容不可用]',
+                    reply_body=reply_body,
+                )
 
     has_top_level = any(
         k in row for k in ('reply_to_local_id', 'reply_to_server_id', 'quoted_sender', 'quoted_preview')
@@ -303,7 +311,7 @@ def parse_reply_metadata(row):
                 quoted_sender=sender or '未知发言人',
                 quoted_sender_wxid=sender_wxid,
                 quoted_preview=preview or '[原消息内容不可用]',
-                reply_body=_clean_str(row.get('text') or '', 8192),
+                reply_body=plain_text_body,
             )
 
     root = _xml_from_row(row)
@@ -314,9 +322,12 @@ def parse_reply_metadata(row):
             reply_body = _clean_str((app.findtext('title') if app is not None else '') or '', 8192)
             sender = _clean_str(parent.findtext('displayname') or '', 256) or '未知发言人'
             server_id = _clean_str(parent.findtext('svrid') or '', 128)
-            sender_wxid = _clean_str(parent.findtext('chatusr') or parent.findtext('fromusr') or '', 256)
-            if sender_wxid.lower().endswith('@chatroom'):
-                sender_wxid = ''
+            sender_wxid = ''
+            for tag in ('chatusr', 'fromusr'):
+                cand_wxid = _clean_str(parent.findtext(tag) or '', 256)
+                if cand_wxid and not cand_wxid.lower().endswith('@chatroom'):
+                    sender_wxid = cand_wxid
+                    break
             preview_raw = (parent.findtext('content') or '').strip()
             if preview_raw.startswith('<'):
                 nested = _parse_xml_root(html.unescape(preview_raw))
@@ -334,7 +345,7 @@ def parse_reply_metadata(row):
                 quoted_sender=sender,
                 quoted_sender_wxid=sender_wxid,
                 quoted_preview=preview or '[原消息内容不可用]',
-                reply_body=reply_body or _clean_str(row.get('text') or '', 8192),
+                reply_body=reply_body or plain_text_body,
             )
     return None
 
@@ -534,11 +545,13 @@ def classify_event_type(row):
         raise ValueError(f'Unsupported kind_name: {kind!r}')
     explicit = row.get('event_type')
     if explicit is not None:
+        if explicit == 'quote':
+            return 'reply'
         if not isinstance(explicit, str) or explicit not in NORMALIZED_EVENT_TYPES:
             raise ValueError(f'Invalid event_type: {explicit!r}')
         return explicit
 
-    if parse_reply_metadata(row) is not None or kind == 'reply':
+    if parse_reply_metadata(row) is not None or kind in {'reply', 'quote'}:
         return 'reply'
     if kind in {'image', 'video', 'file'}:
         return kind
@@ -572,7 +585,7 @@ def is_ordinary_text(row):
         return False
     if row.get('kind_name') != 'text' or row.get('local_type') != 1 or not isinstance(row.get('text'), str):
         return False
-    if any(k in row for k in ('attachments', 'link', 'article', 'reply', 'placeholder', 'local_paths', 'resources')):
+    if any(k in row for k in ('attachments', 'link', 'article', 'reply', 'quote', 'placeholder', 'local_paths', 'resources')):
         return False
     if parse_reply_metadata(row) is not None or parse_link_metadata(row) is not None:
         return False
@@ -622,7 +635,9 @@ def validate_rich_fields(message):
     if 'local_paths' in message or 'resources' in message:
         raise ValueError('Client local_paths must never cross the wire')
     event_type = message.get('event_type')
-    if event_type is not None and (not isinstance(event_type, str) or event_type not in NORMALIZED_EVENT_TYPES):
+    if event_type is not None and (
+        not isinstance(event_type, str) or event_type not in (NORMALIZED_EVENT_TYPES | {'quote'})
+    ):
         raise ValueError('Invalid event_type')
 
     attachments = message.get('attachments')

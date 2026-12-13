@@ -9,7 +9,7 @@ VERSION = 'w2f-text-ingest-v1'
 MAX_BODY = 2 * 1024 * 1024
 MAX_EVENT = 256 * 1024
 MAX_BATCH = 100
-_RICH_MARKER_KEYS = ('event_type', 'attachments', 'link', 'reply', 'placeholder', 'local_paths', 'resources')
+_RICH_MARKER_KEYS = ('event_type', 'attachments', 'link', 'reply', 'quote', 'placeholder', 'local_paths', 'resources')
 
 
 class ProtocolError(ValueError):

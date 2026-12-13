@@ -269,6 +269,9 @@ class Delivery:
             else:
                 event_type = classify_event_type(row)
 
+        if event_type == 'quote':
+            event_type = 'reply'
+
         if event_type == 'text':
             specs = []
             for part_text in attributed_text(name, row['text']):
@@ -332,8 +335,14 @@ class Delivery:
             return specs
 
         if event_type == 'reply':
-            reply_meta = row.get('reply') or parse_reply_metadata(row) or {}
-            body = str(row.get('text') or '').strip() or '[回复消息]'
+            parsed_reply = parse_reply_metadata(row) or {}
+            reply_meta = row.get('reply') or parsed_reply
+            raw_text = str(row.get('text') or '').strip()
+            body = (
+                str(parsed_reply.get('reply_body') or '').strip()
+                or ('' if raw_text.startswith('<') else raw_text)
+                or '[回复消息]'
+            )
             parent_mid = self._find_parent_message_id(db, b['user_id'], b['id'], reply_meta)
             if parent_mid:
                 specs = []

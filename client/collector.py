@@ -11,6 +11,7 @@ import subprocess
 import time
 import uuid
 
+from client.image_codec import ImageDecodeError, decode_image_file
 from w2f_protocol.media import (
     MAX_FILE_BYTES,
     MAX_IMAGE_BYTES,
@@ -308,6 +309,78 @@ class Collector:
                 return filtered[0][0], filtered[0][1], filtered[0][3]
         return candidates[0][0], candidates[0][1], candidates[0][3]
 
+    def _ordered_image_candidates(self, resources):
+        candidates = []
+        for res in resources or ():
+            if not isinstance(res, dict):
+                continue
+            thumb = bool(res.get('thumbnail_only', False))
+            res_name = str(res.get('file_name') or res.get('filename') or '')
+            paths = res.get('local_paths')
+            if not isinstance(paths, list):
+                continue
+            for raw in paths:
+                if not isinstance(raw, str) or not raw.strip():
+                    continue
+                candidate = Path(raw)
+                if not candidate.is_absolute() or candidate.is_symlink():
+                    continue
+                try:
+                    resolved = candidate.resolve()
+                    if resolved.is_symlink() or not resolved.is_file():
+                        continue
+                    size = resolved.stat().st_size
+                except OSError:
+                    continue
+                if size <= 0:
+                    continue
+                candidates.append((resolved, thumb, size, res_name))
+        originals = sorted((c for c in candidates if not c[1]), key=lambda c: c[2], reverse=True)
+        thumbs = sorted((c for c in candidates if c[1]), key=lambda c: c[2], reverse=True)
+        return [(c[0], c[1], c[3]) for c in (originals + thumbs)]
+
+    @staticmethod
+    def _normalize_image_filename(raw_name, fallback_prefix, decoded_ext):
+        cleaned = safe_filename(raw_name or f'{fallback_prefix}{decoded_ext}')
+        stem, dot, suffix = cleaned.rpartition('.')
+        suffix_l = (dot + suffix).lower() if dot else ''
+        valid_exts = {
+            '.jpg': {'.jpg', '.jpeg'},
+            '.png': {'.png'},
+            '.gif': {'.gif'},
+            '.webp': {'.webp'},
+            '.bmp': {'.bmp'},
+        }.get(decoded_ext, {decoded_ext})
+        if not dot or suffix_l in {'.dat', '.bin', '.wxgf', '.tmp'} or suffix_l not in valid_exts:
+            base = stem if (dot and stem) else cleaned
+            return safe_filename(f'{base}{decoded_ext}')
+        return cleaned
+
+    def _stage_media_bytes(self, event_id, part_index, data, max_bytes):
+        if not data:
+            return 'missing', 0, '', b'', ''
+        total = len(data)
+        if total > max_bytes:
+            return 'too_large', total, '', data[:64], ''
+
+        media_dir = self.root / 'media'
+        media_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        relpath = f'media/{event_id}-{part_index}.bin'
+        target = self.root / relpath
+        tmp = media_dir / f'.stage-{event_id}-{part_index}-{os.urandom(6).hex()}.tmp'
+        sha = hashlib.sha256(data).hexdigest()
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'wb') as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, target)
+            return 'pending_upload', total, sha, data[:64], relpath
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            return 'missing', 0, '', b'', ''
+
     def _stage_media_file(self, event_id, part_index, src_path, max_bytes):
         try:
             stat_size = src_path.stat().st_size
@@ -370,16 +443,44 @@ class Collector:
 
         if event_type in {'image', 'sticker'}:
             resources = self._resolve_media_resources(config, row, event_type)
-            selected = self._select_local_media(resources, prefer_original=True)
+            ordered = self._ordered_image_candidates(resources)
             max_bytes = _max_media_bytes(event_type)
             row_thumb = bool(row.get('thumbnail_only', False))
-            if selected:
-                src_path, thumb_only, cand_name = selected
+            att = None
+            relpath = ''
+            last_reason = 'resource_missing'
+            for src_path, thumb_only, cand_name in ordered:
                 thumb_flag = bool(thumb_only or row_thumb)
-                status, byte_size, sha256, head, relpath = self._stage_media_file(event_id, 0, src_path, max_bytes)
-                ctype = detect_content_type(cand_name or src_path.name, head, 'image/png')
-                default_ext = '.png' if ctype == 'image/png' else '.jpg' if ctype == 'image/jpeg' else '.bin'
-                fname = safe_filename(row.get('filename') or cand_name or src_path.name or f'{event_type}{default_ext}')
+                try:
+                    decoded_bytes, decoded_ctype, decoded_ext = decode_image_file(
+                        src_path, max_bytes=max_bytes, allow_macos_derivation=True,
+                    )
+                except OverflowError:
+                    try:
+                        raw_size = src_path.stat().st_size
+                    except OSError:
+                        raw_size = max_bytes + 1
+                    fname = safe_filename(row.get('filename') or cand_name or src_path.name or f'{event_type}.bin')
+                    att = dict(
+                        part_index=0, kind=event_type, filename=fname,
+                        content_type='application/octet-stream',
+                        byte_size=raw_size, sha256='', thumbnail_only=thumb_flag,
+                        status='too_large', reason='exceeds_max_media_bytes',
+                    )
+                    relpath = ''
+                    break
+                except (ImageDecodeError, OSError):
+                    last_reason = 'image_decode_failed'
+                    continue
+
+                status, byte_size, sha256, _, relpath = self._stage_media_bytes(
+                    event_id, 0, decoded_bytes, max_bytes,
+                )
+                fname = self._normalize_image_filename(
+                    row.get('filename') or cand_name or src_path.name,
+                    event_type,
+                    decoded_ext,
+                )
                 if status == 'pending_upload':
                     staged_files.append(self.root / relpath)
                     reason = ''
@@ -388,17 +489,19 @@ class Collector:
                 else:
                     sha256, relpath, reason = '', '', 'resource_missing'
                 att = dict(
-                    part_index=0, kind=event_type, filename=fname, content_type=ctype,
+                    part_index=0, kind=event_type, filename=fname, content_type=decoded_ctype,
                     byte_size=byte_size, sha256=sha256, thumbnail_only=thumb_flag,
                     status=status, reason=reason,
                 )
-            else:
+                break
+
+            if att is None:
                 fname = safe_filename(row.get('filename') or f'{event_type}.bin')
                 relpath = ''
                 att = dict(
                     part_index=0, kind=event_type, filename=fname, content_type='application/octet-stream',
                     byte_size=0, sha256='', thumbnail_only=row_thumb,
-                    status='missing', reason='resource_missing',
+                    status='missing', reason=last_reason,
                 )
             msg['attachments'] = [att]
             media_rows.append((

@@ -10,7 +10,7 @@ import uuid
 from cloud.enrollment import user_row
 from cloud.store import StoreError
 from w2f_protocol.ingest import VERSION, ProtocolError, identifier
-from w2f_protocol.media import MAX_MEDIA_BYTES, safe_filename
+from w2f_protocol.media import MAX_MEDIA_BYTES, classify_event_type, safe_filename
 
 MIGRATION = '''
 CREATE TABLE w2f_media_attachments(
@@ -205,7 +205,15 @@ def record_ingested_media(db, user_id, binding_id, event_id, message):
     if not media_schema_ready(db):
         return 'stored', []
 
-    event_type = str(message.get('event_type') or ('text' if message.get('kind_name') == 'text' and message.get('local_type') == 1 else message.get('kind_name') or 'text'))
+    try:
+        event_type = classify_event_type(message)
+    except ValueError:
+        event_type = str(
+            message.get('event_type')
+            or ('text' if message.get('kind_name') == 'text' and message.get('local_type') == 1 else message.get('kind_name') or 'text')
+        )
+    if event_type == 'quote':
+        event_type = 'reply'
     server_id = str(message.get('server_id') or '').strip()
     db.execute(
         '''INSERT INTO w2f_message_refs(event_id, user_id, binding_id, local_id, server_id, event_type)

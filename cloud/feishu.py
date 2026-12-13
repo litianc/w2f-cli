@@ -11,6 +11,7 @@ import urllib.request
 import uuid
 
 PERMISSION_CODES = {99991672, 99991676, 99991679}
+CONTACT_SCOPE_ERROR_CODES = {40003, 40004, 40014, 41050}
 SCOPE_TOKEN_RE = re.compile(r'\b(?:im|contact|bot|bitable|drive|docx):[a-z0-9:._-]+\b')
 _LOOPBACK_MOCK_RE = re.compile(r'http://127\.0\.0\.1:(\d{1,5})')
 _OPEN_ID_RE = re.compile(r'ou_[A-Za-z0-9_-]{1,128}')
@@ -356,6 +357,195 @@ class Feishu:
             raise DeliveryError('readback_mismatch_or_unavailable','failed') from None
         return dict(message_id=message_id,verified=True)
 
+    @staticmethod
+    def _directory_candidate(item, open_id, fallback_mobile='', fallback_email=''):
+        return dict(
+            open_id=open_id,
+            name=str(item.get('name') or ''),
+            en_name=str(item.get('en_name') or ''),
+            nickname=str(item.get('nickname') or ''),
+            department_ids=[str(d) for d in (item.get('department_ids') or [])],
+            masked_mobile=mask_mobile(item.get('mobile') or fallback_mobile),
+            masked_email=mask_email(item.get('email') or fallback_email),
+        )
+
+    @staticmethod
+    def _filter_directory_candidates(seen_users, raw_emails, query, limit, truncated=False):
+        q = query.strip().lower() if isinstance(query, str) else ''
+        filtered = []
+        for uid, cand in seen_users.items():
+            if q:
+                haystack = ' '.join((
+                    cand['name'], cand['en_name'], cand['nickname'],
+                    raw_emails.get(uid, ''), cand['open_id'],
+                )).lower()
+                if q not in haystack:
+                    continue
+            filtered.append(cand)
+        filtered.sort(key=lambda c: (c['name'], c['open_id']))
+        return filtered[:limit], (truncated or len(filtered) > limit)
+
+    def _directory_search_via_scopes(self, token, query='', limit=50):
+        """Fallback lookup via /contact/v3/scopes when root department query lacks authority (e.g. code=40004)."""
+        max_scope_pages = 5
+        max_scope_users = 50
+        max_scope_depts = 10
+        max_raw = 200
+        scope_user_ids = []
+        scope_dept_ids = []
+        seen_users = {}
+        raw_emails = {}
+        collected_missing = []
+        truncated = False
+
+        def note_missing(body, defaults=()):
+            for tok in extract_missing_scopes(body, defaults):
+                if tok not in collected_missing:
+                    collected_missing.append(tok)
+
+        page_token = None
+        for _ in range(max_scope_pages):
+            params = {'user_id_type': 'open_id', 'department_id_type': 'open_department_id', 'page_size': '50'}
+            if page_token:
+                params['page_token'] = page_token
+            path = '/open-apis/contact/v3/scopes?' + urllib.parse.urlencode(params)
+            try:
+                status, body, _ = self._request(path, None, token, send=False)
+            except DeliveryError:
+                truncated = True
+                break
+            code = body.get('code')
+            if type(code) is int and (code in PERMISSION_CODES or code in CONTACT_SCOPE_ERROR_CODES):
+                note_missing(body, ('contact:contact.base:readonly',))
+                truncated = True
+                break
+            if status != 200 or type(code) is not int or code != 0:
+                note_missing(body)
+                truncated = True
+                break
+            data = body.get('data') or {}
+            if not isinstance(data, dict):
+                break
+            for uid in (data.get('user_ids') or []):
+                uid_str = str(uid or '')
+                if _OPEN_ID_RE.fullmatch(uid_str) and uid_str not in scope_user_ids:
+                    if len(scope_user_ids) >= max_scope_users:
+                        truncated = True
+                        break
+                    scope_user_ids.append(uid_str)
+            for did in (data.get('department_ids') or []):
+                did_str = str(did or '').strip()
+                if did_str and did_str != '0' and did_str not in scope_dept_ids:
+                    if len(scope_dept_ids) >= max_scope_depts:
+                        truncated = True
+                        break
+                    scope_dept_ids.append(did_str)
+            if not data.get('has_more') or not data.get('page_token'):
+                break
+            page_token = str(data['page_token'])
+
+        for dept in scope_dept_ids:
+            if len(seen_users) >= max_raw:
+                truncated = True
+                break
+            dept_page_token = None
+            while len(seen_users) < max_raw:
+                params = {'department_id': dept, 'user_id_type': 'open_id', 'page_size': '50'}
+                if dept_page_token:
+                    params['page_token'] = dept_page_token
+                path = '/open-apis/contact/v3/users/find_by_department?' + urllib.parse.urlencode(params)
+                try:
+                    status, body, _ = self._request(path, None, token, send=False)
+                except DeliveryError:
+                    truncated = True
+                    break
+                code = body.get('code')
+                if type(code) is int and (code in PERMISSION_CODES or code in CONTACT_SCOPE_ERROR_CODES):
+                    note_missing(body)
+                    truncated = True
+                    break
+                if status != 200 or type(code) is not int or code != 0:
+                    note_missing(body)
+                    truncated = True
+                    break
+                data = body.get('data') or {}
+                items = data.get('items') or []
+                if not isinstance(items, list):
+                    break
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    uid = str(item.get('open_id') or '')
+                    if not _OPEN_ID_RE.fullmatch(uid) or uid in seen_users:
+                        continue
+                    seen_users[uid] = self._directory_candidate(item, uid)
+                    raw_emails[uid] = str(item.get('email') or '')
+                    if len(seen_users) >= max_raw:
+                        truncated = True
+                        break
+                if not data.get('has_more') or not data.get('page_token'):
+                    break
+                dept_page_token = str(data['page_token'])
+
+        for uid in scope_user_ids:
+            if uid in seen_users:
+                continue
+            if len(seen_users) >= max_raw:
+                truncated = True
+                break
+            user_path = f'/open-apis/contact/v3/users/{urllib.parse.quote(uid, safe="")}?user_id_type=open_id'
+            try:
+                u_status, u_body, _ = self._request(user_path, None, token, send=False)
+            except DeliveryError:
+                truncated = True
+                continue
+            u_code = u_body.get('code')
+            if u_status == 200 and type(u_code) is int and u_code == 0:
+                user_obj = (u_body.get('data') or {}).get('user')
+                if isinstance(user_obj, dict):
+                    seen_users[uid] = self._directory_candidate(user_obj, uid)
+                    raw_emails[uid] = str(user_obj.get('email') or '')
+                continue
+            if type(u_code) is int and (u_code in PERMISSION_CODES or u_code in CONTACT_SCOPE_ERROR_CODES):
+                note_missing(u_body, ('contact:user.base:readonly',) if u_code in PERMISSION_CODES else ())
+            else:
+                note_missing(u_body)
+            truncated = True
+
+        candidates, is_truncated = self._filter_directory_candidates(seen_users, raw_emails, query, limit, truncated)
+        if candidates:
+            return dict(
+                ok=True,
+                permission_denied=False,
+                missing_scopes=[],
+                actionable_message='',
+                candidates=candidates,
+                truncated=is_truncated,
+                manual_fallback_allowed=True,
+                lookup_mode='app_scopes_fallback',
+            )
+
+        missing = list(dict.fromkeys([
+            *collected_missing,
+            'contact:user.base:readonly',
+            'contact:contact.base:readonly',
+        ]))
+        return dict(
+            ok=False,
+            permission_denied=True,
+            missing_scopes=missing,
+            actionable_message=(
+                '当前应用仅有部分通讯录可用范围，无根部门查询权限且未在可用范围内匹配到目标同事。'
+                '请在飞书开放平台检查应用「可用范围」是否包含目标成员，并开通 '
+                'contact:user.base:readonly 与 contact:contact.base:readonly 权限，'
+                '或直接手工填写内部同事 open_id。'
+            ),
+            candidates=[],
+            truncated=False,
+            manual_fallback_allowed=True,
+            lookup_mode='app_scopes_fallback',
+        )
+
     def directory_search(self, token, query='', department_id='0', mobile=None, email=None, limit=50):
         """Search colleague candidates via the selected owned app's tenant_access_token."""
         limit = max(1, min(100, int(limit)))
@@ -372,11 +562,11 @@ class Feishu:
                 payload, token, send=False,
             )
             code = body.get('code')
-            if type(code) is int and code in PERMISSION_CODES:
+            if type(code) is int and (code in PERMISSION_CODES or code in CONTACT_SCOPE_ERROR_CODES):
                 return dict(
                     ok=False, permission_denied=True,
                     missing_scopes=extract_missing_scopes(body, ('contact:user.id:readonly',)),
-                    actionable_message='当前应用缺少按手机号或邮箱匹配用户权限，请补充权限或直接手工填写 open_id。',
+                    actionable_message='当前应用缺少按手机号或邮箱匹配用户权限（或目标成员不在可用范围内），请补充权限或直接手工填写 open_id。',
                     candidates=[], truncated=False, manual_fallback_allowed=True,
                 )
             if status != 200 or type(code) is not int or code != 0:
@@ -395,15 +585,7 @@ class Feishu:
                 uid = str(item.get('user_id') or item.get('open_id') or '')
                 if not _OPEN_ID_RE.fullmatch(uid):
                     continue
-                candidates.append(dict(
-                    open_id=uid,
-                    name=str(item.get('name') or ''),
-                    en_name=str(item.get('en_name') or ''),
-                    nickname=str(item.get('nickname') or ''),
-                    department_ids=[str(d) for d in (item.get('department_ids') or [])],
-                    masked_mobile=mask_mobile(item.get('mobile') or clean_mobile),
-                    masked_email=mask_email(item.get('email') or clean_email),
-                ))
+                candidates.append(self._directory_candidate(item, uid, clean_mobile, clean_email))
             return dict(
                 ok=True, permission_denied=False, missing_scopes=[], actionable_message='',
                 candidates=candidates[:limit], truncated=len(candidates) > limit,
@@ -414,6 +596,7 @@ class Feishu:
         queue = [root_dept]
         seen_depts = set()
         seen_users = {}
+        raw_emails = {}
         truncated = False
         max_depts = 20
         max_raw = 200
@@ -440,6 +623,11 @@ class Feishu:
                         )
                     truncated = True
                     break
+                if type(code) is int and code in CONTACT_SCOPE_ERROR_CODES:
+                    if len(seen_depts) == 1 and not seen_users:
+                        return self._directory_search_via_scopes(token, query=query, limit=limit)
+                    truncated = True
+                    break
                 if status != 200 or type(code) is not int or code != 0:
                     raise DeliveryError(
                         'directory_lookup_failed',
@@ -458,15 +646,8 @@ class Feishu:
                     uid = str(item.get('open_id') or '')
                     if not _OPEN_ID_RE.fullmatch(uid) or uid in seen_users:
                         continue
-                    seen_users[uid] = dict(
-                        open_id=uid,
-                        name=str(item.get('name') or ''),
-                        en_name=str(item.get('en_name') or ''),
-                        nickname=str(item.get('nickname') or ''),
-                        department_ids=[str(d) for d in (item.get('department_ids') or [])],
-                        masked_mobile=mask_mobile(item.get('mobile')),
-                        masked_email=mask_email(item.get('email')),
-                    )
+                    seen_users[uid] = self._directory_candidate(item, uid)
+                    raw_emails[uid] = str(item.get('email') or '')
                     if len(seen_users) >= max_raw:
                         truncated = True
                         break
@@ -490,23 +671,17 @@ class Feishu:
                             cid = str(item.get('open_department_id') or item.get('department_id') or '')
                             if cid and cid not in seen_depts and cid not in queue:
                                 queue.append(cid)
-                elif type(c_body.get('code')) is int and c_body['code'] in PERMISSION_CODES:
+                elif type(c_body.get('code')) is int and (
+                    c_body['code'] in PERMISSION_CODES or c_body['code'] in CONTACT_SCOPE_ERROR_CODES
+                ):
                     truncated = True
         if queue:
             truncated = True
 
-        q = query.strip().lower() if isinstance(query, str) else ''
-        filtered = []
-        for cand in seen_users.values():
-            if q:
-                haystack = ' '.join((cand['name'], cand['en_name'], cand['nickname'], cand['open_id'])).lower()
-                if q not in haystack:
-                    continue
-            filtered.append(cand)
-        filtered.sort(key=lambda c: (c['name'], c['open_id']))
+        candidates, is_truncated = self._filter_directory_candidates(seen_users, raw_emails, query, limit, truncated)
         return dict(
             ok=True, permission_denied=False, missing_scopes=[], actionable_message='',
-            candidates=filtered[:limit], truncated=truncated or len(filtered) > limit,
+            candidates=candidates, truncated=is_truncated,
             manual_fallback_allowed=True,
         )
 

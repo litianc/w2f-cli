@@ -22,6 +22,9 @@ class FeishuMockServer:
         self.chat_modes: dict[str, str] = {}
         self.fail_once_modes: dict[str, str] = {}
         self.departments: dict[str, dict[str, dict]] = {}
+        self.scopes: dict[str, dict] = {}
+        self.users: dict[str, dict[str, dict]] = {}
+        self.user_modes: dict[tuple[str, str], str] = {}
         self.chats: dict[str, dict[str, dict]] = {}
         self.invalid_open_ids: set[str] = set()
         self.requests: list[dict] = []
@@ -96,6 +99,18 @@ class FeishuMockServer:
                             error=dict(permission_violations=[dict(subject='contact:contact.base:readonly')]),
                         ))
                         return
+                    if mode in {'dept_40004', 'dept_40004_scopes_denied', 'dept_40004_user_denied'} and dept == '0':
+                        self.reply(400, dict(
+                            code=40004,
+                            msg=f'no dept authority error secret={secret}',
+                        ))
+                        return
+                    if mode in {'dept_40004', 'dept_40004_scopes_denied', 'dept_40004_user_denied'} and dept not in dept_map:
+                        self.reply(400, dict(
+                            code=40004,
+                            msg=f'no dept authority error secret={secret}',
+                        ))
+                        return
                     page_size = int((query.get('page_size') or ['50'])[0])
                     offset = int((query.get('page_token') or ['0'])[0])
                     page = users[offset:offset + page_size]
@@ -121,6 +136,70 @@ class FeishuMockServer:
                         entry = outer.departments.get(app_id, {}).get(dept, dict(children=[]))
                         children = [dict(open_department_id=cid, name='Dept-' + cid) for cid in entry.get('children', [])]
                     self.reply(200, dict(code=0, data=dict(items=children, has_more=False)))
+                    return
+
+                if path == '/open-apis/contact/v3/scopes':
+                    app_id = self._auth_app()
+                    if not app_id:
+                        self.reply(401, dict(code=99991671, msg='invalid token'))
+                        return
+                    with outer._lock:
+                        outer.requests.append(dict(method='GET', path=self.path, app_id=app_id, body=None))
+                        mode = outer.app_modes.get(app_id, 'success')
+                        secret = outer.apps.get(app_id, '')
+                        scope_data = dict(outer.scopes.get(app_id, {}))
+                    if mode == 'dept_40004_scopes_denied':
+                        self.reply(400, dict(
+                            code=99991672,
+                            msg=f'Access denied. Need contact:contact.base:readonly secret={secret}',
+                            error=dict(permission_violations=[dict(subject='contact:contact.base:readonly')]),
+                        ))
+                        return
+                    user_ids = list(scope_data.get('user_ids', []))
+                    dept_ids = list(scope_data.get('department_ids', []))
+                    page_size = int((query.get('page_size') or ['50'])[0])
+                    offset = int((query.get('page_token') or ['0'])[0])
+                    page_users = user_ids[offset:offset + page_size]
+                    has_more = offset + page_size < len(user_ids)
+                    self.reply(200, dict(
+                        code=0,
+                        data=dict(
+                            user_ids=page_users,
+                            department_ids=dept_ids if offset == 0 else [],
+                            has_more=has_more,
+                            page_token=str(offset + page_size) if has_more else '',
+                        ),
+                    ))
+                    return
+
+                if path.startswith('/open-apis/contact/v3/users/'):
+                    app_id = self._auth_app()
+                    if not app_id:
+                        self.reply(401, dict(code=99991671, msg='invalid token'))
+                        return
+                    open_id = urllib.parse.unquote(path.removeprefix('/open-apis/contact/v3/users/'))
+                    with outer._lock:
+                        outer.requests.append(dict(method='GET', path=self.path, app_id=app_id, body=None))
+                        mode = outer.app_modes.get(app_id, 'success')
+                        user_mode = outer.user_modes.get((app_id, open_id), 'success')
+                        secret = outer.apps.get(app_id, '')
+                        user = outer.users.get(app_id, {}).get(open_id)
+                        if user is None:
+                            for dept_entry in outer.departments.get(app_id, {}).values():
+                                user = next((u for u in dept_entry.get('users', []) if u.get('open_id') == open_id), None)
+                                if user is not None:
+                                    break
+                    if mode == 'dept_40004_user_denied' or user_mode == 'permission_denied':
+                        self.reply(400, dict(
+                            code=99991672,
+                            msg=f'Missing contact:user.base:readonly secret={secret}',
+                            error=dict(permission_violations=[dict(subject='contact:user.base:readonly')]),
+                        ))
+                        return
+                    if not user:
+                        self.reply(400, dict(code=40003, msg=f'no user authority error secret={secret}'))
+                        return
+                    self.reply(200, dict(code=0, data=dict(user=user)))
                     return
 
                 if path == '/open-apis/im/v1/chats':

@@ -444,6 +444,88 @@ class ContactsAndChatsTests(unittest.TestCase):
         reloaded = self._get(f'/api/admin/users/{user_id}/contacts/{charlie_c["id"]}').json()
         self.assertEqual(reloaded['feishu_identities'], [])
 
+    def test_03b_directory_lookup_40004_scopes_fallback_and_manual_fallback(self):
+        user_id, _, _ = self._create_user_and_device('部分范围通讯录用户', 'acct_dir_40004')
+        app_uuid, app_id, secret = self._create_app(user_id, 'cli_verify_app_scope', '部分范围应用')
+
+        # 1. Partial-member app: find_by_department?department_id=0 returns code=40004,
+        #    while /contact/v3/scopes returns 2 open_ids (one per-user denied, one readable).
+        self.mock.app_modes[app_id] = 'dept_40004'
+        self.mock.scopes[app_id] = dict(
+            user_ids=['ou_verify_scope_denied', 'ou_verify_scope_colleague'],
+            department_ids=[],
+        )
+        self.mock.user_modes[(app_id, 'ou_verify_scope_denied')] = 'permission_denied'
+        self.mock.users[app_id] = {
+            'ou_verify_scope_colleague': dict(
+                open_id='ou_verify_scope_colleague',
+                name='张研发',
+                en_name='Devon Zhang',
+                nickname='Devon',
+                department_ids=['od_part'],
+                mobile='13700008899',
+                email='devon@example.com',
+            ),
+        }
+
+        for q in ('张研发', 'Devon', 'devon@example.com'):
+            res = self._get(
+                f'/api/admin/users/{user_id}/apps/{app_uuid}/directory?query='
+                + q
+            )
+            self.assertEqual(res.status_code, 200, res.text)
+            body = res.json()
+            self.assertTrue(body['ok'], body)
+            self.assertFalse(body['permission_denied'])
+            self.assertEqual(body['lookup_mode'], 'app_scopes_fallback')
+            self.assertTrue(body['manual_fallback_allowed'])
+            self.assertEqual(len(body['candidates']), 1)
+            self.assertEqual(body['candidates'][0]['open_id'], 'ou_verify_scope_colleague')
+            self.assertEqual(body['candidates'][0]['masked_mobile'], '137****8899')
+            self.assertEqual(body['candidates'][0]['masked_email'], 'd***@example.com')
+            self.assertNotIn('devon@example.com', res.text)
+            self.assertNotIn('13700008899', res.text)
+            self.assertNotIn(secret, res.text)
+
+        # 2. Exact L3 live case: scopes returns only an out-of-target colleague -> HTTP 200 manual fallback (never 403)
+        miss = self._get(f'/api/admin/users/{user_id}/apps/{app_uuid}/directory?query=不在范围的同事')
+        self.assertEqual(miss.status_code, 200, miss.text)
+        mj = miss.json()
+        self.assertFalse(mj['ok'])
+        self.assertTrue(mj['permission_denied'])
+        self.assertTrue(mj['manual_fallback_allowed'])
+        self.assertEqual(mj['lookup_mode'], 'app_scopes_fallback')
+        self.assertIn('contact:user.base:readonly', mj['missing_scopes'])
+        self.assertIn('contact:contact.base:readonly', mj['missing_scopes'])
+        self.assertIn('可用范围', mj['actionable_message'])
+        self.assertNotIn(secret, miss.text)
+
+        # 3. code=40004 + /users/{open_id} permission denied (99991672) -> HTTP 200 manual fallback
+        self.mock.app_modes[app_id] = 'dept_40004_user_denied'
+        user_denied = self._get(f'/api/admin/users/{user_id}/apps/{app_uuid}/directory?query=张研发')
+        self.assertEqual(user_denied.status_code, 200, user_denied.text)
+        udj = user_denied.json()
+        self.assertFalse(udj['ok'])
+        self.assertTrue(udj['permission_denied'])
+        self.assertTrue(udj['manual_fallback_allowed'])
+        self.assertEqual(udj['lookup_mode'], 'app_scopes_fallback')
+        self.assertIn('contact:user.base:readonly', udj['missing_scopes'])
+        self.assertIn('contact:contact.base:readonly', udj['missing_scopes'])
+        self.assertNotIn(secret, user_denied.text)
+
+        # 4. code=40004 + /contact/v3/scopes permission denied (99991672) -> HTTP 200 manual fallback
+        self.mock.app_modes[app_id] = 'dept_40004_scopes_denied'
+        scopes_denied = self._get(f'/api/admin/users/{user_id}/apps/{app_uuid}/directory?query=张研发')
+        self.assertEqual(scopes_denied.status_code, 200, scopes_denied.text)
+        sdj = scopes_denied.json()
+        self.assertFalse(sdj['ok'])
+        self.assertTrue(sdj['permission_denied'])
+        self.assertTrue(sdj['manual_fallback_allowed'])
+        self.assertEqual(sdj['lookup_mode'], 'app_scopes_fallback')
+        self.assertIn('contact:contact.base:readonly', sdj['missing_scopes'])
+        self.assertIn('contact:user.base:readonly', sdj['missing_scopes'])
+        self.assertNotIn(secret, scopes_denied.text)
+
     def test_04_idempotent_group_creation_external_rejection_reconcile_and_binding(self):
         user_id, dev_id, _ = self._create_user_and_device('建群用户', 'acct_chats')
         app_uuid, app_id, secret = self._create_app(user_id, 'cli_verify_app_chats', '建群应用')

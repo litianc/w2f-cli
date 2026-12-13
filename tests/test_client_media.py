@@ -4,12 +4,15 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import uuid
 
+from client import image_codec
 from client.collector import Collector
 from client.upload import Uploader
 from w2f_protocol.ingest import ProtocolError, VERSION, digest, validate_event
@@ -130,6 +133,81 @@ class ProtocolMediaValidationTests(unittest.TestCase):
         self.assertEqual(rmeta['quoted_preview'], '上一条原消息')
         self.assertEqual(rmeta['reply_body'], '同意这个方案')
 
+        rion_quote_xml = (
+            '<msg><appmsg><title>收到引用消息</title><type>57</type>'
+            '<refermsg><chatusr>wxid_quoted_rion</chatusr><type>1</type>'
+            '<createtime>1790515900</createtime><msgsource></msgsource><displayname></displayname>'
+            '<svrid>7788990011223344556</svrid><fromusr>wxid_quoted_rion</fromusr>'
+            '<content>被引用的原文</content></refermsg></appmsg></msg>'
+        )
+        qmeta = parse_reply_metadata({
+            'kind_name': 'quote', 'local_type': 244813135921, 'server_id': 7788990011223344999,
+            'text': rion_quote_xml, 'content': rion_quote_xml,
+        })
+        self.assertEqual(qmeta['reply_to_server_id'], '7788990011223344556')
+        self.assertEqual(qmeta['quoted_sender_wxid'], 'wxid_quoted_rion')
+        self.assertEqual(qmeta['quoted_sender'], '未知发言人')
+        self.assertEqual(qmeta['quoted_preview'], '被引用的原文')
+        self.assertEqual(qmeta['reply_body'], '收到引用消息')
+
+    def test_collects_rion_quote_message_without_unsupported_error(self):
+        with tempfile.TemporaryDirectory(prefix='w2f-quote-collect-') as tmp:
+            root = Path(tmp).resolve()
+            state = root / 'state'
+            source = root / 'source.json'
+            resources = root / 'resources.json'
+            source.write_text('[]', encoding='utf-8')
+            resources.write_text('{}', encoding='utf-8')
+            reader = root / 'reader'
+            reader.write_text('#!/usr/bin/env python3\n' + READER_SCRIPT, encoding='utf-8')
+            reader.chmod(0o700)
+            env = {**os.environ, 'CLIENT_MEDIA_SOURCE': str(source), 'CLIENT_MEDIA_RESOURCES': str(resources)}
+
+            def cli(*args):
+                p = subprocess.run(
+                    [sys.executable, '-m', 'client', '--state-dir', str(state), *args],
+                    cwd=ROOT, env=env, capture_output=True, text=True, encoding='utf-8', timeout=15,
+                )
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                return json.loads(p.stdout)
+
+            cli('init', '--reader', str(reader), '--account', 'acct-quote')
+            cli('enable', '--talker', 'synthetic-quote-room')
+            quote_xml = (
+                '<msg><appmsg><title>这是回复正文</title><type>57</type>'
+                '<refermsg><chatusr>wxid_orig_sender</chatusr><type>1</type>'
+                '<createtime>1790515900</createtime><msgsource></msgsource><displayname></displayname>'
+                '<svrid>5566778899001122334</svrid><fromusr>wxid_orig_sender</fromusr>'
+                '<content>上一条待引用消息</content></refermsg></appmsg></msg>'
+            )
+            source.write_text(json.dumps([
+                dict(
+                    talker='synthetic-quote-room',
+                    local_id=27,
+                    server_id=5566778899001122999,
+                    sender_wxid='wxid_replier',
+                    sender='回复者',
+                    create_time=1790515978,
+                    local_type=244813135921,
+                    kind_name='quote',
+                    text=quote_xml,
+                    content=quote_xml,
+                ),
+            ], ensure_ascii=False), encoding='utf-8')
+
+            status = cli('collect')
+            self.assertEqual(status['pending_count'], 1)
+            self.assertEqual(status['streams'][0]['read_cursor'], 27)
+            self.assertIsNone(status['streams'][0]['error_code'])
+            ev = cli('pending')['events'][0]
+            validate_event(ev)
+            msg = ev['message']
+            self.assertEqual(msg['event_type'], 'reply')
+            self.assertEqual(msg['text'], '这是回复正文')
+            self.assertEqual(msg['reply']['reply_to_server_id'], '5566778899001122334')
+            self.assertEqual(msg['reply']['quoted_sender_wxid'], 'wxid_orig_sender')
+            self.assertEqual(msg['reply']['quoted_preview'], '上一条待引用消息')
+
 
 class ClientMediaCollectionTests(unittest.TestCase):
     def setUp(self):
@@ -149,7 +227,7 @@ class ClientMediaCollectionTests(unittest.TestCase):
             'CLIENT_MEDIA_RESOURCES': str(self.resources),
         }
         reader = self.root / 'reader'
-        reader.write_text(f'#!{sys.executable}\n' + READER_SCRIPT, encoding='utf-8')
+        reader.write_text('#!/usr/bin/env python3\n' + READER_SCRIPT, encoding='utf-8')
         reader.chmod(0o700)
         self.reader = reader
 
@@ -280,6 +358,145 @@ class ClientMediaCollectionTests(unittest.TestCase):
         # Ensure rolled-back page 2 did not leave orphaned staged binary files
         media_files = list((self.state / 'media').glob('*')) if (self.state / 'media').exists() else []
         self.assertEqual(media_files, [])
+
+    def test_decrypts_wechat_v4_v2_v1_and_legacy_xor_dat_images(self):
+        # 1. Verify FIPS-197 AES-128-ECB known vector (Appendix B) on pure-Python fallback
+        nist_key = bytes.fromhex('2b7e151628aed2a6abf7158809cf4f3c')
+        nist_pt = bytes.fromhex('3243f6a8885a308d313198a2e0370734')
+        nist_ct = bytes.fromhex('3925841d02dc09fbdc118597196a0b32')
+        self.assertEqual(image_codec._aes128_ecb_decrypt_pure(nist_key, nist_ct), nist_pt)
+
+        # Pure-Python AES-128-ECB encryption helper for building realistic V1/V2 .dat test fixtures
+        def encrypt_block(key: bytes, block: bytes) -> bytes:
+            rks = image_codec._expand_aes128_round_keys(key)
+            s = [block[i] ^ rks[0][i] for i in range(16)]
+
+            def xtime(x):
+                return ((x << 1) ^ 0x1B) & 0xFF if (x & 0x80) else (x << 1) & 0xFF
+
+            for r in range(1, 11):
+                s = [image_codec._SBOX[x] for x in s]
+                s = [
+                    s[0], s[5], s[10], s[15],
+                    s[4], s[9], s[14], s[3],
+                    s[8], s[13], s[2], s[7],
+                    s[12], s[1], s[6], s[11],
+                ]
+                if r < 10:
+                    nxt = []
+                    for c in range(4):
+                        a0, a1, a2, a3 = s[4 * c:4 * c + 4]
+                        t = a0 ^ a1 ^ a2 ^ a3
+                        nxt.extend((
+                            a0 ^ t ^ xtime(a0 ^ a1),
+                            a1 ^ t ^ xtime(a1 ^ a2),
+                            a2 ^ t ^ xtime(a2 ^ a3),
+                            a3 ^ t ^ xtime(a3 ^ a0),
+                        ))
+                    s = nxt
+                rk = rks[r]
+                s = [s[i] ^ rk[i] for i in range(16)]
+            return bytes(s)
+
+        def make_v_dat(magic: bytes, plain: bytes, key: bytes, xor_byte: int, head_len: int = 1024, tail_len: int = 64) -> bytes:
+            head_len = min(head_len, len(plain))
+            tail_len = min(tail_len, len(plain) - head_len)
+            pad = 16 - (head_len % 16)
+            padded_head = plain[:head_len] + bytes([pad]) * pad
+            enc_head = b''.join(encrypt_block(key, padded_head[i:i + 16]) for i in range(0, len(padded_head), 16))
+            mid_end = len(plain) - tail_len
+            tail_enc = bytes(b ^ xor_byte for b in plain[mid_end:])
+            return magic + struct.pack('<II', head_len, tail_len) + b'\x01' + enc_head + plain[head_len:mid_end] + tail_enc
+
+        # Construct synthetic macOS xwechat_files + kvcomm key derivation layout
+        acct_root = self.root / 'wx_container' / 'Documents' / 'xwechat_files' / 'wxid_demo_1a2b'
+        kvcomm = self.root / 'wx_container' / 'Documents' / 'app_data' / 'net' / 'kvcomm'
+        attach_dir = acct_root / 'msg' / 'attach' / 'room1'
+        kvcomm.mkdir(parents=True)
+        attach_dir.mkdir(parents=True)
+        code_num = 1234567
+        (kvcomm / f'key_{code_num}_sample.statistic').write_bytes(b'')
+        v2_key = hashlib.md5(f'{code_num}wxid_demo'.encode()).hexdigest()[:16].encode('ascii')
+        v2_xor = code_num & 255
+
+        jpeg_plain = b'\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01' + b'V2-JPEG-BODY-' * 120 + b'\xff\xd9'
+        png_plain = b'\x89PNG\r\n\x1a\n' + b'V1-PNG-BODY-' * 120
+        gif_plain = b'GIF89a' + b'XOR-GIF-BODY-' * 40
+        webp_plain = b'RIFF\x24\x01\x00\x00WEBP' + b'XOR-WEBP-BODY-' * 30
+
+        v2_dat_path = attach_dir / 'photo_v2.dat'
+        v2_dat_path.write_bytes(make_v_dat(image_codec.V2_MAGIC, jpeg_plain, v2_key, v2_xor))
+
+        v1_key, v1_xor = image_codec.V1_DEFAULT_KEY
+        v1_dat_path = attach_dir / 'photo_v1.dat'
+        v1_dat_path.write_bytes(make_v_dat(image_codec.V1_MAGIC, png_plain, v1_key, v1_xor, head_len=64, tail_len=32))
+
+        xor_gif_path = attach_dir / 'anim.dat'
+        xor_gif_path.write_bytes(bytes(b ^ 0x5A for b in gif_plain))
+
+        xor_webp_path = attach_dir / 'pic.dat'
+        xor_webp_path.write_bytes(bytes(b ^ 0xA7 for b in webp_plain))
+
+        corrupt_dat_path = attach_dir / 'broken.dat'
+        corrupt_dat_path.write_bytes(image_codec.V2_MAGIC + struct.pack('<II', 32, 8) + b'\x01' + b'BAD' * 30)
+
+        self._cli('init', '--reader', str(self.reader), '--account', 'acct-dat')
+        self._cli('enable', '--talker', 'synthetic-dat-room')
+        rows = [
+            dict(talker='synthetic-dat-room', local_id=1, server_id='301', sender_wxid='wx_u1', sender='A',
+                 create_time=3001, local_type=3, kind_name='image', text='[图片]'),
+            dict(talker='synthetic-dat-room', local_id=2, server_id='302', sender_wxid='wx_u1', sender='A',
+                 create_time=3002, local_type=3, kind_name='image', text='[图片]'),
+            dict(talker='synthetic-dat-room', local_id=3, server_id='303', sender_wxid='wx_u1', sender='A',
+                 create_time=3003, local_type=3, kind_name='image', text='[图片]'),
+            dict(talker='synthetic-dat-room', local_id=4, server_id='304', sender_wxid='wx_u1', sender='A',
+                 create_time=3004, local_type=3, kind_name='image', text='[图片]'),
+            dict(talker='synthetic-dat-room', local_id=5, server_id='305', sender_wxid='wx_u1', sender='A',
+                 create_time=3005, local_type=3, kind_name='image', text='[图片]'),
+            dict(talker='synthetic-dat-room', local_id=6, server_id='306', sender_wxid='wx_u1', sender='A',
+                 create_time=3006, local_type=1, kind_name='text', text='坏图之后继续采集'),
+        ]
+        self.source.write_text(json.dumps(rows, ensure_ascii=False), encoding='utf-8')
+        self.resources.write_text(json.dumps({
+            '1': [{'local_paths': [str(v2_dat_path)], 'thumbnail_only': False}],
+            '2': [{'local_paths': [str(v1_dat_path)], 'thumbnail_only': False}],
+            '3': [{'local_paths': [str(xor_gif_path)], 'thumbnail_only': False}],
+            '4': [{'local_paths': [str(xor_webp_path)], 'thumbnail_only': False}],
+            '5': [{'local_paths': [str(corrupt_dat_path)], 'thumbnail_only': False}],
+        }), encoding='utf-8')
+
+        # Force pure-Python AES fallback explicitly via in-process Collector to prove zero-dep behavior
+        collector = Collector(self.state)
+        with patch.dict(os.environ, self.env), patch.object(image_codec, '_CRYPTO_AES', None):
+            status = collector.collect()
+        self.assertEqual(status['pending_count'], 6)
+        self.assertEqual(status['pending_media_count'], 4)
+        self.assertEqual(status['streams'][0]['read_cursor'], 6)
+
+        events = collector.pending()['events']
+        expected = [
+            (jpeg_plain, 'image/jpeg', 'photo_v2.jpg'),
+            (png_plain, 'image/png', 'photo_v1.png'),
+            (gif_plain, 'image/gif', 'anim.gif'),
+            (webp_plain, 'image/webp', 'pic.webp'),
+        ]
+        for idx, (raw_img, ctype, fname) in enumerate(expected):
+            validate_event(events[idx])
+            att = events[idx]['message']['attachments'][0]
+            self.assertEqual(att['status'], 'pending_upload')
+            self.assertEqual(att['content_type'], ctype)
+            self.assertEqual(att['filename'], fname)
+            self.assertEqual(att['byte_size'], len(raw_img))
+            self.assertEqual(att['sha256'], hashlib.sha256(raw_img).hexdigest())
+            staged_bytes = (self.state / 'media' / f"{events[idx]['event_id']}-0.bin").read_bytes()
+            self.assertEqual(staged_bytes, raw_img)
+
+        # Corrupt .dat MUST fail closed as missing (never upload raw encrypted bytes!)
+        att_bad = events[4]['message']['attachments'][0]
+        self.assertEqual(att_bad['status'], 'missing')
+        self.assertEqual(att_bad['reason'], 'image_decode_failed')
+        self.assertFalse((self.state / 'media' / f"{events[4]['event_id']}-0.bin").exists())
+        self.assertEqual(events[5]['message']['text'], '坏图之后继续采集')
 
     def test_v040_1_to_v040_4_migration_preserves_state(self):
         legacy_dir = self.root / 'legacy-v1'
