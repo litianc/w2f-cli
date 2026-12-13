@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
-"""Automated L1/L2 6-criteria acceptance verification for w2f-cli v0.4.0 cloud & diagnostics."""
+"""Automated L1/L2 6-criteria acceptance verification for w2f-cli v0.4.0 cloud, media, Mac & diagnostics."""
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import socket
+import ssl
+import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from unittest.mock import patch
 
@@ -23,16 +29,63 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from fastapi.testclient import TestClient  # noqa: E402
+import uvicorn  # noqa: E402
 
-from cloud.admin_overview_ui import install as install_overview_ui  # noqa: E402
+from client.collector import Collector  # noqa: E402
+from client.mac_service import install_service  # noqa: E402
+from client.upload import Uploader  # noqa: E402
 from cloud.app import Settings, create_app  # noqa: E402
 from cloud.applications import Applications  # noqa: E402
 from cloud.delivery import Delivery, SAFE_RETRY_SECONDS  # noqa: E402
-from cloud.diagnostics import DiagnosticsService, REDACT_KEY_RE, REDACTED, mask_app_id  # noqa: E402
+from cloud.diagnostics import DiagnosticsService, REDACTED, mask_app_id  # noqa: E402
 from cloud.feishu import DeliveryError, Feishu  # noqa: E402
+from cloud.runtime import certificate_files  # noqa: E402
 from cloud.tests._feishu_mock import FeishuMockServer  # noqa: E402
 from cloud.tests._pg_sqlite import SqliteBackedStore  # noqa: E402
 from w2f_protocol.ingest import VERSION  # noqa: E402
+
+SYNTHETIC_READER = '''
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+def arg(name, default=None):
+    return args[args.index(name) + 1] if name in args else default
+
+cmd = args[0] if args else ''
+if cmd == 'doctor':
+    print(json.dumps({'ok': True, 'checks': [{'name': 'synthetic', 'ok': True}]}, ensure_ascii=False))
+elif cmd == 'sync-page':
+    rows = json.loads(Path(__SOURCE_FILE__).read_text(encoding='utf-8'))
+    base = int(arg('--after-local-id', '0'))
+    high = int(arg('--through-local-id', str(max([r['local_id'] for r in rows], default=0))))
+    after = int(arg('--page-after-local-id', str(base)))
+    limit = int(arg('--limit', '100'))
+    rows = [r for r in rows if base < r['local_id'] <= high and r['local_id'] > after]
+    page = rows[:limit]
+    print(json.dumps({
+        'ok': True,
+        'data': {
+            'contract': 'ordered_sync_v1',
+            'messages': page,
+            'through_local_id': high,
+            'has_more': len(rows) > limit,
+            'next': {'time': page[-1]['create_time'], 'local_id': page[-1]['local_id']} if len(rows) > limit else None,
+        },
+    }, ensure_ascii=False))
+elif cmd == 'media':
+    lid = arg('--local-id')
+    rmap = json.loads(Path(__RES_FILE__).read_text(encoding='utf-8'))
+    print(json.dumps({'ok': True, 'data': {'resources': rmap.get(lid, [])}}, ensure_ascii=False))
+else:
+    print(json.dumps({'ok': False, 'error': {'message': 'unsupported'}}))
+    sys.exit(1)
+'''
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
 
 
 class _MemoryLogHandler(logging.Handler):
@@ -86,13 +139,17 @@ class AcceptanceHarness:
 
     def __init__(self):
         self._temp = tempfile.TemporaryDirectory(prefix='w2f-v040-accept-')
-        self.root = Path(self._temp.name)
+        self.root = Path(self._temp.name).resolve()
+        self.data_dir = self.root / 'cloud-data'
+        self.media_dir = self.root / 'cloud-media'
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.media_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / 'cloud.sqlite3'
         self.clock = _MutableClock()
         self.settings = Settings(
             'v040-ci',
             'a' * 40,
-            self.root,
+            self.data_dir,
             'admin',
             'accept-admin-password-0001-keep',
             'accept-db-password-0001-keep',
@@ -102,7 +159,10 @@ class AcceptanceHarness:
         self.store.migrate()
         self.diagnostics = DiagnosticsService(self.store, clock=self.clock)
 
-        self._env_patch = patch.dict(os.environ, {'W2F_FEISHU_BASE_URL': self.mock.base_url})
+        self._env_patch = patch.dict(os.environ, {
+            'W2F_FEISHU_BASE_URL': self.mock.base_url,
+            'W2F_MEDIA_DIR': str(self.media_dir),
+        })
         self._env_patch.start()
         self._store_patch = patch('cloud.app.Store', side_effect=lambda s: SqliteBackedStore(s, str(self.db_path)))
         self._store_patch.start()
@@ -111,6 +171,10 @@ class AcceptanceHarness:
 
         self.app = self._build_app()
         self.client = TestClient(self.app)
+        self._tls_server = None
+        self._tls_thread = None
+        self._tls_url = ''
+        self._ca_file = None
         self.auth = (self.settings.admin_user, self.settings.admin_password)
         self.tracked_secrets: list[str] = [
             self.settings.admin_password,
@@ -124,25 +188,56 @@ class AcceptanceHarness:
         self._root_logger.addHandler(self._log_handler)
 
     def _build_app(self):
-        app = create_app(self.settings)
-        # Mount overview routes in-process without modifying cloud/app.py or cloud/admin.py.
-        from fastapi import Depends, HTTPException
-        from fastapi.security import HTTPBasic, HTTPBasicCredentials
-        import secrets as _secrets
+        return create_app(self.settings)
 
-        basic = HTTPBasic()
+    def _start_tls_server(self) -> tuple[str, Path]:
+        if self._tls_server is not None and self._ca_file is not None:
+            return self._tls_url, self._ca_file
+        tls_root = self.root / 'tls-state'
+        tls_root.mkdir(parents=True, exist_ok=True)
+        certificate_files(tls_root, '127.0.0.1')
+        self._ca_file = tls_root / 'pki/ca.crt'
+        port = _free_port()
+        self._tls_url = f'https://127.0.0.1:{port}'
+        config = uvicorn.Config(
+            self.app,
+            host='127.0.0.1',
+            port=port,
+            ssl_keyfile=str(tls_root / 'tls/server.key'),
+            ssl_certfile=str(tls_root / 'tls/server.crt'),
+            log_level='error',
+        )
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        self._tls_server = server
+        self._tls_thread = thread
+        ctx = ssl.create_default_context(cafile=str(self._ca_file))
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                with opener.open(f'{self._tls_url}/health/live', timeout=1) as resp:
+                    if resp.status == 200:
+                        return self._tls_url, self._ca_file
+            except Exception:
+                time.sleep(0.05)
+        raise RuntimeError('Local TLS cloud server failed to become ready')
 
-        def auth_dep(credentials: HTTPBasicCredentials = Depends(basic)) -> None:
-            user_ok = _secrets.compare_digest(credentials.username.encode(), self.settings.admin_user.encode())
-            pass_ok = _secrets.compare_digest(credentials.password.encode(), self.settings.admin_password.encode())
-            if not (user_ok and pass_ok):
-                raise HTTPException(401, 'Authentication required', headers={'WWW-Authenticate': 'Basic'})
-
-        install_overview_ui(app, self.store, auth_dep, diagnostics=self.diagnostics)
-        return app
+    def _stop_tls_server(self) -> None:
+        if self._tls_server is not None:
+            self._tls_server.should_exit = True
+            if self._tls_thread is not None:
+                self._tls_thread.join(timeout=5)
+            self._tls_server = None
+            self._tls_thread = None
 
     def close(self) -> None:
         self._root_logger.removeHandler(self._log_handler)
+        self._stop_tls_server()
         self.client.close()
         self._pg_patch.stop()
         self._store_patch.stop()
@@ -166,7 +261,7 @@ class AcceptanceHarness:
         for secret in self.tracked_secrets:
             if secret in text_payload:
                 raise AssertionError('Tracked secret leaked into output')
-        markers = ('secret_cipher', 'tenant_access_token', 'mock-token-')
+        markers = ('secret_cipher', 'tenant_access_token', 'mock-token-', 'storage_relpath')
         if not allow_redacted_secret_keys:
             markers = markers + ('"app_secret"',)
         for marker in markers:
@@ -838,7 +933,210 @@ class AcceptanceHarness:
         r_resume = self.post(f'/api/admin/users/{user_id}/bindings/{b_unk["id"]}/delivery', dict(enabled=True, reason='尝试强行恢复'))
         _assert(r_resume.status_code == 409 and r_resume.json()['error'] == 'reconciliation_required', 'unknown_expired blocks resume until reconciled', checks)
 
-        return dict(assertions_checked=checks[0])
+        # Slice 2 real Collector -> Loopback TLS Uploader -> Delivery E2E rich-media & reply pipeline
+        tls_url, ca_file = self._start_tls_server()
+        chat_media = 'oc_verify_accept_media'
+        self.mock.chats[app_id][chat_media] = dict(
+            chat_id=chat_media, name='媒体与引用验收群', bot_in_chat=True, members=set(), chat_status='normal',
+        )
+        c_alice = self.post(f'/api/admin/users/{user_id}/contacts', dict(
+            request_id=str(uuid.uuid4()), confirmed_name='林小满', member_type='internal',
+        )).json()
+        self.post(f'/api/admin/users/{user_id}/contacts/{c_alice["id"]}/wechat', dict(
+            request_id=str(uuid.uuid4()), wechat_sender_id='wxid_accept_alice', source_account='accept_acct_media',
+        ))
+        c_bob = self.post(f'/api/admin/users/{user_id}/contacts', dict(
+            request_id=str(uuid.uuid4()), confirmed_name='陈外协', member_type='external',
+        )).json()
+        self.post(f'/api/admin/users/{user_id}/contacts/{c_bob["id"]}/wechat', dict(
+            request_id=str(uuid.uuid4()), wechat_sender_id='wxid_accept_bob', source_account='accept_acct_media',
+        ))
+
+        media_work = self.root / 'accept-media-client'
+        media_work.mkdir(parents=True, exist_ok=True)
+        src_json = media_work / 'source.json'
+        res_json = media_work / 'resources.json'
+        src_json.write_text('[]', encoding='utf-8')
+        res_json.write_text('{}', encoding='utf-8')
+        reader_path = media_work / 'synthetic-reader'
+        reader_body = (
+            SYNTHETIC_READER
+            .replace('__SOURCE_FILE__', repr(str(src_json)))
+            .replace('__RES_FILE__', repr(str(res_json)))
+        )
+        reader_path.write_text(f'#!{sys.executable}\n' + reader_body, encoding='utf-8')
+        reader_path.chmod(0o700)
+
+        collector = Collector(media_work / 'state')
+        collector.initialize(str(reader_path), 'accept_acct_media')
+        media_talker = 'accept-media@chatroom'
+        media_stream = collector.enable(media_talker)
+        media_dev_id = collector.status()['device_id']
+        media_tok = 'dev-tok-media-' + uuid.uuid4().hex + '-' + uuid.uuid4().hex
+        self.tracked_secrets.append(media_tok)
+        media_code = self.post(f'/api/admin/users/{user_id}/codes', dict(request_id=str(uuid.uuid4()))).json()['code']
+        r_media_enroll = self.post('/api/v1/enrollments', dict(
+            code=media_code, device_id=media_dev_id, source_account='accept_acct_media',
+            token=media_tok, client_version='0.4.0-accept.2', platform='darwin',
+        ), auth=False)
+        _assert(r_media_enroll.status_code == 200, 'media client enrolled cleanly', checks)
+
+        b_media = self.post(f'/api/admin/users/{user_id}/bindings', dict(
+            request_id=str(uuid.uuid4()), device_id=media_dev_id, talker=media_talker,
+            application_id=app_uuid, chat_id=chat_media, stream_id=media_stream['id'],
+            verify_target=True, enable_delivery=True,
+        )).json()['binding']
+
+        creds_file = media_work / 'creds.json'
+        creds_fd = os.open(creds_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(creds_fd, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(dict(
+                protocol=VERSION, device_id=media_dev_id, source_account='accept_acct_media',
+                auth_version=1, token=media_tok,
+            )))
+        uploader = Uploader(collector, clock=self.clock)
+        uploader.connect(creds_file, tls_url, ca_file)
+
+        orig_bytes = b'\x89PNG\r\n\x1a\n' + b'ACCEPT-ORIG-IMAGE-' * 10
+        big_thumb_bytes = b'\xff\xd8\xff' + b'ACCEPT-BIG-THUMB-' * 40
+        pdf_bytes = b'%PDF-1.4\n1 0 obj\n<<>>\nendobj\n' + b'ACCEPT-PDF-' * 20
+        media_assets = media_work / 'assets'
+        media_assets.mkdir()
+        (media_assets / 'orig.png').write_bytes(orig_bytes)
+        (media_assets / 'big_thumb.jpg').write_bytes(big_thumb_bytes)
+        (media_assets / 'report.pdf').write_bytes(pdf_bytes)
+
+        article_url = 'https://mp.weixin.qq.com/s?__biz=MzA1&mid=2650&idx=1&sn=accept123'
+        media_rows = [
+            dict(talker=media_talker, local_id=1, server_id='9501', sender_wxid='wxid_accept_alice', sender='Alice',
+                 create_time=1001, local_type=3, kind_name='image', text='[图片]'),
+            dict(talker=media_talker, local_id=2, server_id='9502', sender_wxid='wxid_accept_alice', sender='Alice',
+                 create_time=1002, local_type=49, kind_name='file', filename='2026验收报告.pdf',
+                 text=f'<appmsg><type>6</type><title>2026验收报告.pdf</title><appattach><totallen>{len(pdf_bytes)}</totallen></appattach><md5>{hashlib.md5(pdf_bytes).hexdigest()}</md5></appmsg>'),
+            dict(talker=media_talker, local_id=3, server_id='9503', sender_wxid='wxid_accept_alice', sender='Alice',
+                 create_time=1003, local_type=49, kind_name='text',
+                 text=f'<msg><appmsg><type>5</type><title>端云验收周报</title><des>富媒体与可靠投递</des><url>{article_url.replace("&", "&amp;")}</url></appmsg></msg>'),
+            dict(talker=media_talker, local_id=4, server_id='9504', sender_wxid='wxid_accept_bob', sender='Bob',
+                 create_time=1004, local_type=1, kind_name='text', text='请核对验收原话'),
+            dict(talker=media_talker, local_id=5, server_id='9505', sender_wxid='wxid_accept_alice', sender='Alice',
+                 create_time=1005, local_type=49, kind_name='text',
+                 text='<msg><appmsg><type>57</type><title>收到，按原话推进</title><refermsg><svrid>9504</svrid><chatusr>wxid_accept_bob</chatusr><displayname>Bob</displayname><content>请核对验收原话</content></refermsg></appmsg></msg>'),
+            dict(talker=media_talker, local_id=6, server_id='9506', sender_wxid='wxid_accept_alice', sender='Alice',
+                 create_time=1006, local_type=49, kind_name='text',
+                 text='<msg><appmsg><type>57</type><title>补充会前结论</title><refermsg><svrid>8888</svrid><chatusr>wxid_accept_bob</chatusr><displayname>Bob旧昵称</displayname><content>启用群同步前的会前结论</content></refermsg></appmsg></msg>'),
+        ]
+        self.tracked_chat_bodies.extend([
+            '请核对验收原话',
+            '收到，按原话推进',
+            '补充会前结论',
+            '启用群同步前的会前结论',
+            '端云验收周报',
+            '富媒体与可靠投递',
+            '2026验收报告.pdf',
+        ])
+        src_json.write_text(json.dumps(media_rows, ensure_ascii=False), encoding='utf-8')
+        res_json.write_text(json.dumps({
+            '1': [
+                {'local_paths': [str(media_assets / 'big_thumb.jpg')], 'thumbnail_only': True},
+                {'local_paths': [str(media_assets / 'orig.png')], 'thumbnail_only': False},
+            ],
+            '2': [{'local_paths': [str(media_assets / 'report.pdf')]}],
+        }), encoding='utf-8')
+
+        collected = collector.collect()
+        _assert(collected['pending_count'] == 6 and collected['pending_media_count'] == 2, 'collected 6 events and 2 staged media items', checks)
+
+        # Simulate offline mid-upload drop on first PUT /media/ -> strict ack invariant holds
+        real_build_opener = urllib.request.build_opener
+        put_attempts = []
+
+        class _MidUploadDropOpener:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def open(self, req, timeout=15):
+                if req.get_method() == 'PUT' and '/media/' in req.full_url:
+                    put_attempts.append(req.full_url)
+                    if len(put_attempts) == 1:
+                        raise urllib.error.URLError('simulated mid-upload offline drop')
+                return self._inner.open(req, timeout=timeout)
+
+        with patch('client.upload.urllib.request.build_opener', side_effect=lambda *a: _MidUploadDropOpener(real_build_opener(*a))):
+            first_up = uploader.upload()
+        _assert(len(put_attempts) == 1, 'mid-upload failure triggered on first PUT', checks)
+        _assert(first_up['errors'] == [dict(stream_id=media_stream['id'], code='cloud_retryable')], 'mid-upload drop surfaces cloud_retryable', checks)
+        pending_media_ev = collector.pending()['events']
+        _assert([e['message']['local_id'] for e in pending_media_ev] == [1, 2], 'media events stay un-acked while binary upload incomplete', checks)
+        img_ev_id = pending_media_ev[0]['event_id']
+
+        msg_waiting = self.client.get(
+            f'/api/v1/messages/{img_ev_id}',
+            headers={'Authorization': f'Bearer {media_tok}'},
+        )
+        _assert(msg_waiting.status_code == 200 and msg_waiting.json()['receive_state'] == 'awaiting_media', 'cloud reports awaiting_media before PUT completes', checks)
+        _assert(msg_waiting.json()['delivery_state'] == 'awaiting_media', 'delivery job stays awaiting_media', checks)
+
+        # Delivery must NOT send later messages out of order while head-of-line awaits media
+        Delivery(self.store, self.transport(), clock=self.clock).run_once(limit=10)
+        _assert(not [m for m in self.mock.sent_messages if m['receive_id'] == chat_media], 'zero out-of-order deliveries during awaiting_media', checks)
+
+        ov_mid = self.get(f'/admin/api/overview?user_id={user_id}', forbid_chat_bodies=True).json()
+        _assert(ov_mid['media']['awaiting_upload'] >= 2 and ov_mid['delivery']['jobs']['awaiting_media'] >= 2, 'overview tracks awaiting_upload & awaiting_media', checks)
+
+        # Retry upload unpatched -> completes cleanly and unlocks ordered delivery
+        second_up = uploader.upload()
+        _assert(second_up['errors'] == [] and second_up['pending_count'] == 0 and second_up['acknowledged_count'] == 2, 'offline retry completes media uploads cleanly', checks)
+
+        media_delivery = Delivery(self.store, self.transport(), clock=self.clock)
+        for _ in range(25):
+            if not media_delivery.run_once(limit=20)['results']:
+                break
+
+        media_sent = [m for m in self.mock.sent_messages if m['receive_id'] == chat_media]
+        _assert(len(media_sent) == 8, f'expected 8 Feishu messages for rich media & replies, got {len(media_sent)}', checks)
+        _assert(media_sent[0]['text'] == '林小满：[图片]', 'image header delivered', checks)
+        _assert(
+            media_sent[1]['msg_type'] == 'image'
+            and self.mock.uploaded_images[media_sent[1]['image_key']]['sha256'] == hashlib.sha256(orig_bytes).hexdigest(),
+            'original-first image SHA-256 preferred over larger thumbnail',
+            checks,
+        )
+        _assert(media_sent[2]['text'] == '林小满：[文件] 2026验收报告.pdf', 'file header delivered', checks)
+        up_file = self.mock.uploaded_files[media_sent[3]['file_key']]
+        _assert(
+            media_sent[3]['msg_type'] == 'file'
+            and up_file['file_type'] == 'pdf'
+            and up_file['file_name'] == '2026验收报告.pdf'
+            and up_file['sha256'] == hashlib.sha256(pdf_bytes).hexdigest(),
+            'file attachment uploaded with exact metadata and SHA-256',
+            checks,
+        )
+        _assert(
+            media_sent[4]['msg_type'] == 'post'
+            and media_sent[4]['parsed_content']['zh_cn']['content'][0][1]['href'] == article_url,
+            'link share formatted as Feishu post with exact URL',
+            checks,
+        )
+        parent_mid = media_sent[5]['message_id']
+        _assert(media_sent[5]['text'] == '陈外协[外部]：请核对验收原话', 'parent message attributed cleanly', checks)
+        _assert(
+            media_sent[6]['parent_message_id'] == parent_mid and media_sent[6]['text'] == '林小满：收到，按原话推进',
+            'native Feishu reply threaded onto parent message_id',
+            checks,
+        )
+        _assert(
+            media_sent[7]['parent_message_id'] == ''
+            and media_sent[7]['text'] == '林小满：> 引用 陈外协[外部]：启用群同步前的会前结论\n补充会前结论',
+            'missing parent falls back to formatted quote block',
+            checks,
+        )
+
+        # Re-uploading and re-running Delivery produce zero duplicates
+        _assert(uploader.upload()['acknowledged_count'] == 0, 'post-ack media upload retry is zero-op', checks)
+        _assert(media_delivery.run_once(limit=10)['results'] == [], 'post-delivery run_once is zero-op', checks)
+        _assert(len([m for m in self.mock.sent_messages if m['receive_id'] == chat_media]) == 8, 'zero duplicate rich-media deliveries after retries', checks)
+
+        return dict(assertions_checked=checks[0], media_messages_delivered=len(media_sent), binding_id=b_media['id'])
 
     # ------------------------------------------------------------------
     # Criterion 6: Sanitized diagnostics overview & secret redaction
@@ -902,6 +1200,8 @@ class AcceptanceHarness:
                 messages=db.execute('SELECT COUNT(*) AS c FROM w2f_messages').fetchone()['c'],
                 jobs=db.execute('SELECT COUNT(*) AS c FROM w2f_delivery_jobs').fetchone()['c'],
                 parts=db.execute('SELECT COUNT(*) AS c FROM w2f_delivery_parts').fetchone()['c'],
+                media_attachments=db.execute('SELECT COUNT(*) AS c FROM w2f_media_attachments').fetchone()['c'],
+                media_jobs=db.execute('SELECT COUNT(*) AS c FROM w2f_media_jobs').fetchone()['c'],
                 audit=db.execute('SELECT COUNT(*) AS c FROM w2f_admin_audit').fetchone()['c'],
                 cursors=[
                     (str(r['id']), r['last_sequence'], r['last_local_id'])
@@ -921,10 +1221,11 @@ class AcceptanceHarness:
         _assert(ov['delivery']['failed'] >= 1, 'failed delivery parts reflected', checks)
         _assert(ov['delivery']['needs_reconcile'] >= 1, 'needs_reconcile delivery parts reflected', checks)
         _assert(ov['delivery']['chat_creations_needs_reconcile'] >= 1, 'chat_creations needs_reconcile reflected', checks)
+        _assert(ov['media']['stored'] >= 2 and ov['media']['stored_bytes'] > 0, 'Slice 2 stored media metrics reflected', checks)
         _assert(ov['storage']['available'] and ov['storage']['writable'] and ov['storage']['total_bytes'] > 0, 'storage summary populated', checks)
         _assert(str(self.root) not in json.dumps(ov), 'host data_dir absolute path never exposed', checks)
 
-        # HTML page CSP & structure checks
+        # HTML page CSP & navigation structure checks
         html_resp = self.get('/admin/overview', forbid_chat_bodies=True)
         _assert(html_resp.status_code == 200, '/admin/overview returns 200', checks)
         _assert(
@@ -936,6 +1237,12 @@ class AcceptanceHarness:
         _assert('<script' not in lowered_html, 'zero <script tags in overview HTML', checks)
         _assert(not re.search(r'\son[a-z]+\s*=', lowered_html), 'zero inline on* handlers in overview HTML', checks)
         _assert('javascript:' not in lowered_html, 'zero javascript: URLs in overview HTML', checks)
+        _assert('富媒体与附件' in html_resp.text, 'overview HTML displays rich-media metrics row', checks)
+        for nav_path in ('/', '/admin/users'):
+            nav_page = self.get(nav_path, forbid_chat_bodies=True)
+            _assert(nav_page.status_code == 200, f'{nav_path} returns 200', checks)
+            for href in ('/admin/overview', '/admin/users', '/admin/apps', '/admin/contacts', '/admin/chats'):
+                _assert(f'href="{href}"' in nav_page.text, f'{nav_path} contains navigation link {href}', checks)
 
         # Poisoned supplemental bundle redaction verification
         poison_secret = 'synthetic-' + uuid.uuid4().hex
@@ -965,6 +1272,106 @@ class AcceptanceHarness:
         # Verify HTTP /admin/api/diagnostics endpoint matches bundle hygiene
         diag_http = self.get('/admin/api/diagnostics', forbid_chat_bodies=True)
         _assert(diag_http.status_code == 200 and diag_http.json()['bundle_version'] == 'w2f-diagnostics-v1', 'diagnostics HTTP endpoint returns bundle', checks)
+        _assert(diag_http.json()['overview']['media']['stored'] >= 2, 'diagnostics bundle includes Slice 2 media metrics', checks)
+
+        # Mac resident doctor --json and install_mac_client.sh --dry-run (strictly in isolated temp dir)
+        mac_base = self.root / 'mac-accept'
+        mac_base.mkdir(parents=True, exist_ok=True)
+        mac_state = mac_base / 'state'
+        mac_service = mac_base / 'state-service'
+        mac_plist = mac_base / 'LaunchAgents'
+        mac_src = mac_base / 'source.json'
+        mac_res = mac_base / 'resources.json'
+        mac_src.write_text('[]', encoding='utf-8')
+        mac_res.write_text('{}', encoding='utf-8')
+        mac_reader = mac_base / 'synthetic-reader'
+        mac_reader.write_text(
+            f'#!{sys.executable}\n'
+            + SYNTHETIC_READER.replace('__SOURCE_FILE__', repr(str(mac_src))).replace('__RES_FILE__', repr(str(mac_res))),
+            encoding='utf-8',
+        )
+        mac_reader.chmod(0o700)
+        Collector(mac_state).initialize(str(mac_reader), 'accept_mac_acct')
+        mac_ca = mac_state / 'cloud-ca-accept.pem'
+        mac_ca.write_text('-----BEGIN CERTIFICATE-----\nACCEPT-CA\n-----END CERTIFICATE-----\n', encoding='utf-8')
+        mac_canary_tok = 'tok-mac-accept-' + uuid.uuid4().hex + '-' + uuid.uuid4().hex
+        self.tracked_secrets.append(mac_canary_tok)
+        mac_cloud_fd = os.open(mac_state / 'cloud.json', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(mac_cloud_fd, 'w', encoding='utf-8') as f:
+            f.write(json.dumps({
+                'url': 'https://cloud.example:8443',
+                'ca': mac_ca.name,
+                'credentials': {
+                    'protocol': VERSION,
+                    'device_id': 'accept-mac-dev',
+                    'source_account': 'accept_mac_acct',
+                    'auth_version': 1,
+                    'token': mac_canary_tok,
+                },
+            }))
+        install_service(
+            mac_state,
+            profile='accept-mac',
+            service_dir=mac_service,
+            plist_dir=mac_plist,
+            python_executable=sys.executable,
+            working_dir=ROOT,
+        )
+        doc_proc = subprocess.run(
+            [
+                sys.executable, '-m', 'client',
+                '--state-dir', str(mac_state),
+                'mac', 'doctor',
+                '--profile', 'accept-mac',
+                '--service-dir', str(mac_service),
+                '--plist-dir', str(mac_plist),
+                '--reader', str(mac_reader),
+                '--live-reader-probe',
+                '--json',
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            timeout=30,
+        )
+        _assert(doc_proc.returncode == 0, f'mac doctor --json failed: {doc_proc.stdout} {doc_proc.stderr}', checks)
+        self.assert_no_secrets(doc_proc.stdout, forbid_chat_bodies=True)
+        doc_report = json.loads(doc_proc.stdout)
+        _assert(doc_report['ok'] is True, 'mac doctor --json ok is True', checks)
+        for key in ('python', 'platform', 'reader', 'state_dir', 'database', 'enrollment', 'launch_agent', 'instance_lock', 'cloud_https'):
+            _assert(key in doc_report['checks'], f'mac doctor includes check {key}', checks)
+        _assert(doc_report['checks']['reader']['probe_ok'] is True, 'mac doctor live reader probe passed', checks)
+        _assert(doc_report['checks']['launch_agent']['plist_installed'] is True, 'mac doctor sees isolated plist', checks)
+
+        installer_sh = ROOT / 'scripts' / 'install_mac_client.sh'
+        sh_syntax = subprocess.run(['/bin/bash', '-n', str(installer_sh)], capture_output=True, text=True, timeout=15)
+        _assert(sh_syntax.returncode == 0, f'install_mac_client.sh bash -n failed: {sh_syntax.stderr}', checks)
+        dry_base = mac_base / 'dry-run'
+        dry_state = dry_base / 'state'
+        dry_venv = dry_base / 'venv'
+        dry_plist = dry_base / 'LaunchAgents'
+        sh_dry = subprocess.run(
+            [
+                '/bin/bash', str(installer_sh),
+                '--dry-run',
+                '--profile', 'accept-dry',
+                '--state-dir', str(dry_state),
+                '--venv-dir', str(dry_venv),
+                '--plist-dir', str(dry_plist),
+                '--python', sys.executable,
+                '--reader', str(mac_reader),
+            ],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            timeout=30,
+        )
+        _assert(sh_dry.returncode == 0, f'install_mac_client.sh --dry-run failed: {sh_dry.stdout} {sh_dry.stderr}', checks)
+        _assert('com.w2f.client.accept-dry' in sh_dry.stdout and '[dry-run]' in sh_dry.stdout, 'install_mac_client.sh --dry-run emitted planned LaunchAgent', checks)
+        _assert(not dry_state.exists() and not dry_venv.exists() and not dry_plist.exists(), 'install_mac_client.sh --dry-run wrote zero files', checks)
+        self.assert_no_secrets(sh_dry.stdout, forbid_chat_bodies=True)
 
         # Confirm strictly read-only DB invariant
         with self.store.connection() as db:
@@ -972,6 +1379,8 @@ class AcceptanceHarness:
                 messages=db.execute('SELECT COUNT(*) AS c FROM w2f_messages').fetchone()['c'],
                 jobs=db.execute('SELECT COUNT(*) AS c FROM w2f_delivery_jobs').fetchone()['c'],
                 parts=db.execute('SELECT COUNT(*) AS c FROM w2f_delivery_parts').fetchone()['c'],
+                media_attachments=db.execute('SELECT COUNT(*) AS c FROM w2f_media_attachments').fetchone()['c'],
+                media_jobs=db.execute('SELECT COUNT(*) AS c FROM w2f_media_jobs').fetchone()['c'],
                 audit=db.execute('SELECT COUNT(*) AS c FROM w2f_admin_audit').fetchone()['c'],
                 cursors=[
                     (str(r['id']), r['last_sequence'], r['last_local_id'])
@@ -990,6 +1399,7 @@ class AcceptanceHarness:
             global_users=ov['users']['total'],
             global_devices=ov['devices']['enrolled'],
             global_sent=ov['delivery']['sent'],
+            global_media_stored=ov['media']['stored'],
             global_needs_reconcile=ov['delivery']['needs_reconcile'],
         )
 

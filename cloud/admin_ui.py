@@ -24,7 +24,7 @@ def shell(content, title='试用者与设备'):
     return f'''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>W2F 云端管理</title>
 <style>body{{font:15px/1.6 system-ui;color:#17252e;background:#f4f6f8;margin:0}}
-main{{max-width:1100px;margin:40px auto;padding:24px}}nav{{display:flex;gap:24px}}
+main{{max-width:1100px;margin:40px auto;padding:24px}}nav{{display:flex;flex-wrap:wrap;gap:24px}}
 a{{color:#2359a3}}section{{background:white;border-radius:12px;padding:24px;margin:20px 0}}
 label{{display:block;margin:12px 0}}input,select,textarea{{padding:8px;max-width:100%;box-sizing:border-box}}
 button{{padding:8px 16px;cursor:pointer}}table{{border-collapse:collapse;width:100%}}
@@ -34,7 +34,7 @@ small{{color:#536571}}.mono{{font-family:monospace;overflow-wrap:anywhere}}.dang
 .badge-ext{{background:#fff2e5;color:#9a4d00}}.badge-ok{{background:#e6f4ea;color:#1e6a34}}.badge-warn{{background:#fce8e6;color:#a52a2a}}
 .inline-form{{display:inline-block;margin:4px 8px 4px 0}}.grid{{display:flex;flex-wrap:wrap;gap:12px;align-items:end}}
 </style><main><small>W2F · v0.4.0 云端原型</small><nav aria-label="管理导航">
-<a href="/">运行概览</a><a href="/admin/users">试用者与设备</a><a href="/admin/apps">飞书应用</a><a href="/admin/contacts">人员与联系人</a><a href="/admin/chats">建群与绑定</a></nav>
+<a href="/">运行概览</a><a href="/admin/overview">运行总览与诊断</a><a href="/admin/users">试用者与设备</a><a href="/admin/apps">飞书应用</a><a href="/admin/contacts">人员与联系人</a><a href="/admin/chats">建群与绑定</a></nav>
 <h1>{esc(title)}</h1>{content}</main></html>'''
 
 
@@ -114,7 +114,8 @@ def install(app, store, authenticate):
         content += (
             f'<p><a href="/admin/users/{esc(user_id)}/apps">管理飞书应用</a>'
             f' · <a href="/admin/users/{esc(user_id)}/contacts">管理联系人与实名</a>'
-            f' · <a href="/admin/users/{esc(user_id)}/chats">建群与群绑定</a></p>'
+            f' · <a href="/admin/users/{esc(user_id)}/chats">建群与群绑定</a>'
+            f' · <a href="/admin/overview?user_id={esc(user_id)}">运行总览与诊断</a></p>'
         )
         if u['enabled']:
             content += form(csrf,'disable_user',dict(user_id=user_id),reason('停用试用者原因')+

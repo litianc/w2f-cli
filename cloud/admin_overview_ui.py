@@ -82,6 +82,7 @@ def render_overview_page(
     contacts_summary = overview_data.get('contacts') or {}
     bindings_summary = overview_data.get('bindings') or {}
     delivery_summary = overview_data.get('delivery') or {}
+    media_summary = overview_data.get('media') or {}
     chat_creations = overview_data.get('chat_creations') or {}
     storage = overview_data.get('storage') or {}
     per_user = overview_data.get('per_user') or []
@@ -139,6 +140,7 @@ def render_overview_page(
     # Section 2: Core KPI summary grid
     jobs_summary = delivery_summary.get('jobs') or {}
     parts_summary = delivery_summary.get('parts') or {}
+    media_jobs = media_summary.get('jobs') or {}
     content += (
         '<section><h2>核心运行指标</h2>'
         f'<p><small>所有指标观测时间：{esc(observed_at)}。查询总览不会推进采集游标或触发状态修改。</small></p>'
@@ -155,7 +157,9 @@ def render_overview_page(
         f'<tr><td>群绑定</td><td>总数 {esc(bindings_summary.get("total", 0))} · 采集启用 {esc(bindings_summary.get("collection_enabled", 0))} · 投递启用 {esc(bindings_summary.get("delivery_enabled", 0))}</td>'
         f'<td>已配目标群 {esc(bindings_summary.get("configured_target", 0))} · 待核对暂停 {esc(bindings_summary.get("paused_reconcile_required", 0))}</td></tr>'
         f'<tr><td>云端存档与飞书投递</td><td>已存档消息 {esc(delivery_summary.get("messages_archived", 0))} · 待投递 {esc(delivery_summary.get("queued", 0))} · 已投递分片 {esc(delivery_summary.get("sent", 0))} · 失败 {esc(delivery_summary.get("failed", 0))} · 待核对 {esc(delivery_summary.get("needs_reconcile", 0))}</td>'
-        f'<td>作业总数 {esc(jobs_summary.get("total", 0))} · 分片总数 {esc(parts_summary.get("total", 0))} · 建群待核对 {esc(chat_creations.get("needs_reconcile", 0))}</td></tr>'
+        f'<td>作业总数 {esc(jobs_summary.get("total", 0))}（待传媒体 {esc(jobs_summary.get("awaiting_media", 0))}） · 分片总数 {esc(parts_summary.get("total", 0))} · 建群待核对 {esc(chat_creations.get("needs_reconcile", 0))}</td></tr>'
+        f'<tr><td>富媒体与附件</td><td>已存档 {esc(media_summary.get("stored", 0))}（{esc(format_bytes(media_summary.get("stored_bytes", 0)))}） · 待上传 {esc(media_summary.get("awaiting_upload", 0))} · 仅缩略图 {esc(media_summary.get("thumbnail_only", 0))}</td>'
+        f'<td>占位待排查作业 {esc(media_jobs.get("placeholder", 0))} · 缺失 {esc(media_summary.get("missing", 0))} · 超限 {esc(media_summary.get("too_large", 0))} · 失败 {esc(media_summary.get("failed", 0))}</td></tr>'
         '</tbody></table></section>'
     )
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,11 +15,9 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from fastapi import Depends, HTTPException
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.testclient import TestClient
 
-from cloud.admin_overview_ui import format_bytes, install as install_overview_ui, render_overview_page
+from cloud.admin_overview_ui import format_bytes, render_overview_page
 from cloud.app import Settings, create_app
 from cloud.applications import Applications
 from cloud.delivery import Delivery, SAFE_RETRY_SECONDS
@@ -148,10 +147,14 @@ class DiagnosticsAndOverviewIntegrationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix='w2f-diag-test-')
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        self.data_dir = self.root / 'cloud-data'
+        self.media_dir = self.root / 'cloud-media'
+        self.data_dir.mkdir()
+        self.media_dir.mkdir()
         self.db_path = self.root / 'cloud.sqlite3'
         self.clock = _MutableClock()
         self.settings = Settings(
-            'v040-ci', 'a' * 40, self.root,
+            'v040-ci', 'a' * 40, self.data_dir,
             'admin', 'diag-test-admin-password-0001', 'diag-test-db-password-0001',
         )
         self.mock = FeishuMockServer().start()
@@ -165,7 +168,10 @@ class DiagnosticsAndOverviewIntegrationTests(unittest.TestCase):
             offline_threshold_seconds=300,
         )
 
-        env_patch = patch.dict(os.environ, {'W2F_FEISHU_BASE_URL': self.mock.base_url})
+        env_patch = patch.dict(os.environ, {
+            'W2F_FEISHU_BASE_URL': self.mock.base_url,
+            'W2F_MEDIA_DIR': str(self.media_dir),
+        })
         env_patch.start()
         self.addCleanup(env_patch.stop)
 
@@ -185,23 +191,12 @@ class DiagnosticsAndOverviewIntegrationTests(unittest.TestCase):
         self.tracked_chat_bodies: list[str] = []
 
     def _make_app(self):
-        app = create_app(self.settings)
-        basic = HTTPBasic()
-        import secrets as _secrets
-
-        def auth_dep(credentials: HTTPBasicCredentials = Depends(basic)) -> None:
-            u_ok = _secrets.compare_digest(credentials.username.encode(), self.settings.admin_user.encode())
-            p_ok = _secrets.compare_digest(credentials.password.encode(), self.settings.admin_password.encode())
-            if not (u_ok and p_ok):
-                raise HTTPException(401, 'Authentication required', headers={'WWW-Authenticate': 'Basic'})
-
-        install_overview_ui(app, self.store, auth_dep, diagnostics=self.diagnostics)
-        return app
+        return create_app(self.settings)
 
     def _assert_clean(self, payload_text: str, *, forbid_chat_bodies: bool = True):
         for s in self.tracked_secrets:
             self.assertNotIn(s, payload_text)
-        for marker in ('secret_cipher', '"app_secret"', 'tenant_access_token', 'mock-token-'):
+        for marker in ('secret_cipher', '"app_secret"', 'tenant_access_token', 'mock-token-', 'storage_relpath'):
             self.assertNotIn(marker, payload_text)
         if forbid_chat_bodies:
             for body in self.tracked_chat_bodies:
@@ -490,6 +485,155 @@ class DiagnosticsAndOverviewIntegrationTests(unittest.TestCase):
         self.assertEqual(ov_hb['devices']['active'], 1)
         self.assertEqual(ov_hb['devices']['items'][0]['heartbeat_source'], 'heartbeat_table')
         self.assertEqual(ov_hb['devices']['items'][0]['last_heartbeat_at'], hb_iso)
+
+    def test_wired_navigation_and_slice2_media_metrics(self):
+        # Verify navigation links are wired on / and /admin/users without disturbing existing nav links
+        for path in ('/', '/admin/users'):
+            page = self._get(path)
+            self.assertEqual(page.status_code, 200)
+            for nav_href in ('/admin/overview', '/admin/users', '/admin/apps', '/admin/contacts', '/admin/chats'):
+                self.assertIn(f'href="{nav_href}"', page.text)
+
+        user_a, dev_a, tok_a = self._create_user_and_device('媒体指标甲', 'media_diag_a')
+        user_b, dev_b, tok_b = self._create_user_and_device('媒体指标乙', 'media_diag_b')
+        app_a_uuid, app_a_id, _ = self._create_app(user_a, 'cli_verify_media_diag_a', '媒体应用甲')
+        chat_a = 'oc_verify_media_diag_a'
+        self.mock.chats[app_a_id] = {
+            chat_a: dict(chat_id=chat_a, name='媒体诊断群甲', bot_in_chat=True, members=set(), chat_status='normal')
+        }
+        bind_a = self._post(f'/api/admin/users/{user_a}/bindings', dict(
+            request_id=str(uuid.uuid4()), device_id=dev_a, talker='media-diag-a@chatroom',
+            application_id=app_a_uuid, chat_id=chat_a, verify_target=True, enable_delivery=False,
+        )).json()['binding']
+        bind_b = self._post(f'/api/admin/users/{user_b}/bindings', dict(
+            request_id=str(uuid.uuid4()), device_id=dev_b, talker='media-diag-b@chatroom',
+            application_id=app_a_uuid, chat_id=chat_a, verify_target=False, enable_delivery=False,
+        ))
+        self.assertEqual(bind_b.status_code, 404)
+
+        app_b_uuid, app_b_id, _ = self._create_app(user_b, 'cli_verify_media_diag_b', '媒体应用乙')
+        chat_b = 'oc_verify_media_diag_b'
+        self.mock.chats[app_b_id] = {
+            chat_b: dict(chat_id=chat_b, name='媒体诊断群乙', bot_in_chat=True, members=set(), chat_status='normal')
+        }
+        bind_b_ok = self._post(f'/api/admin/users/{user_b}/bindings', dict(
+            request_id=str(uuid.uuid4()), device_id=dev_b, talker='media-diag-b@chatroom',
+            application_id=app_b_uuid, chat_id=chat_b, verify_target=True, enable_delivery=False,
+        )).json()['binding']
+
+        thumb_bytes = b'\xff\xd8\xff' + b'THUMB-DIAG-' * 12
+        thumb_sha = hashlib.sha256(thumb_bytes).hexdigest()
+        secret_fname = '机密财务附件-仅内部测试.png'
+        self.tracked_chat_bodies.append(secret_fname)
+
+        ev_a1 = str(uuid.uuid4())
+        ev_a2 = str(uuid.uuid4())
+        ev_b1 = str(uuid.uuid4())
+        batch_a = dict(
+            protocol=VERSION,
+            device_id=dev_a,
+            source_account='media_diag_a',
+            auth_version=1,
+            events=[
+                dict(
+                    sequence=1, event_id=ev_a1, stream_id=bind_a['stream_id'],
+                    message=dict(
+                        talker='media-diag-a@chatroom', local_id=1, create_time=1750000201,
+                        sender_wxid='wxid_ma1', sender='甲发图', local_type=3, kind_name='image',
+                        text='[图片]', event_type='image',
+                        attachments=[dict(
+                            part_index=0, kind='image', filename=secret_fname, content_type='image/jpeg',
+                            byte_size=len(thumb_bytes), sha256=thumb_sha, thumbnail_only=True,
+                            status='pending_upload', reason='',
+                        )],
+                    ),
+                ),
+                dict(
+                    sequence=2, event_id=ev_a2, stream_id=bind_a['stream_id'],
+                    message=dict(
+                        talker='media-diag-a@chatroom', local_id=2, create_time=1750000202,
+                        sender_wxid='wxid_ma1', sender='甲缺失', local_type=3, kind_name='image',
+                        text='[图片]', event_type='image',
+                        attachments=[dict(
+                            part_index=0, kind='image', filename='missing_secret.png', content_type='image/png',
+                            byte_size=0, sha256='', thumbnail_only=False,
+                            status='missing', reason='resource_missing',
+                        )],
+                    ),
+                ),
+            ],
+        )
+        r_a = self.client.post('/api/v1/events', json=batch_a, headers={'Authorization': f'Bearer {tok_a}'})
+        self.assertEqual(r_a.status_code, 200, r_a.text)
+        self.assertEqual(r_a.json()['receipts'][0]['state'], 'awaiting_media')
+
+        batch_b = dict(
+            protocol=VERSION,
+            device_id=dev_b,
+            source_account='media_diag_b',
+            auth_version=1,
+            events=[dict(
+                sequence=1, event_id=ev_b1, stream_id=bind_b_ok['stream_id'],
+                message=dict(
+                    talker='media-diag-b@chatroom', local_id=1, create_time=1750000203,
+                    sender_wxid='wxid_mb1', sender='乙发图', local_type=3, kind_name='image',
+                    text='[图片]', event_type='image',
+                    attachments=[dict(
+                        part_index=0, kind='image', filename='b_only.png', content_type='image/png',
+                        byte_size=len(thumb_bytes), sha256=thumb_sha, thumbnail_only=False,
+                        status='pending_upload', reason='',
+                    )],
+                ),
+            )],
+        )
+        self.assertEqual(
+            self.client.post('/api/v1/events', json=batch_b, headers={'Authorization': f'Bearer {tok_b}'}).status_code,
+            200,
+        )
+
+        # Before uploading ev_a1 binary: awaiting_upload and awaiting_media job visible in scoped overview
+        ov_a_before = self._get(f'/admin/api/overview?user_id={user_a}').json()
+        self.assertEqual(ov_a_before['media']['awaiting_upload'], 1)
+        self.assertEqual(ov_a_before['media']['missing'], 1)
+        self.assertEqual(ov_a_before['media']['jobs']['placeholder'], 1)
+        self.assertEqual(ov_a_before['delivery']['jobs']['awaiting_media'], 1)
+        self.assertEqual(ov_a_before['delivery']['queued'], 2)
+
+        # Upload ev_a1 binary -> transitions to stored + thumbnail_only=1 + stored_bytes=len(thumb_bytes)
+        put_a = self.client.put(
+            f'/api/v1/events/{ev_a1}/media/0',
+            content=thumb_bytes,
+            headers={'Authorization': f'Bearer {tok_a}', 'X-W2F-SHA256': thumb_sha},
+        )
+        self.assertEqual(put_a.status_code, 200, put_a.text)
+
+        ov_a_after = self._get(f'/admin/api/overview?user_id={user_a}').json()
+        self.assertEqual(ov_a_after['media']['stored'], 1)
+        self.assertEqual(ov_a_after['media']['awaiting_upload'], 0)
+        self.assertEqual(ov_a_after['media']['thumbnail_only'], 1)
+        self.assertEqual(ov_a_after['media']['stored_bytes'], len(thumb_bytes))
+        self.assertEqual(ov_a_after['media']['missing'], 1)
+        self.assertEqual(ov_a_after['media']['jobs']['placeholder'], 1)
+        self.assertEqual(ov_a_after['delivery']['jobs']['awaiting_media'], 0)
+
+        # Tenant B overview must remain strictly isolated (no stored media from A)
+        ov_b = self._get(f'/admin/api/overview?user_id={user_b}').json()
+        self.assertEqual(ov_b['media']['stored'], 0)
+        self.assertEqual(ov_b['media']['awaiting_upload'], 1)
+        self.assertEqual(ov_b['media']['stored_bytes'], 0)
+
+        # Global overview & HTML page include combined media metrics under strict CSP without leaking filename/relpath
+        ov_global = self._get('/admin/api/overview').json()
+        self.assertEqual(ov_global['media']['stored'], 1)
+        self.assertEqual(ov_global['media']['awaiting_upload'], 1)
+        self.assertEqual(ov_global['media']['missing'], 1)
+        self.assertEqual(ov_global['media']['stored_bytes'], len(thumb_bytes))
+        diag_a = self._get(f'/admin/api/diagnostics?user_id={user_a}').json()
+        self.assertEqual(diag_a['overview']['media']['stored'], 1)
+        html_a = self._get(f'/admin/overview?user_id={user_a}')
+        self.assertEqual(html_a.status_code, 200)
+        self.assertIn('富媒体与附件', html_a.text)
+        self.assertIn(f'/admin/users/{user_a}', html_a.text)
 
 
 class AcceptanceGateScriptTests(unittest.TestCase):

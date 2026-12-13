@@ -662,7 +662,7 @@ class DiagnosticsService:
             else:
                 job_rows = db.execute(job_sql).fetchall()
 
-            job_counts = dict(pending=0, sending=0, retry=0, sent=0, failed=0, needs_reconcile=0)
+            job_counts = dict(pending=0, awaiting_media=0, sending=0, retry=0, sent=0, failed=0, needs_reconcile=0)
             unsplit_queued_jobs = 0
             unsplit_failed_jobs = 0
             unsplit_unknown_jobs = 0
@@ -682,14 +682,14 @@ class DiagnosticsService:
                         unsplit_unknown_jobs += 1
                 elif st in job_counts:
                     job_counts[st] += 1
-                    if not has_parts and st in {'pending', 'sending', 'retry'}:
+                    if not has_parts and st in {'pending', 'awaiting_media', 'sending', 'retry'}:
                         unsplit_queued_jobs += 1
                     elif not has_parts and st == 'failed':
                         unsplit_failed_jobs += 1
 
                 if not has_parts:
                     u_del = per_user_delivery.setdefault(uid, dict(queued=0, sent=0, failed=0, needs_reconcile=0))
-                    if st in {'pending', 'sending', 'retry'}:
+                    if st in {'pending', 'awaiting_media', 'sending', 'retry'}:
                         u_del['queued'] += 1
                     elif st == 'failed':
                         u_del['failed'] += 1
@@ -748,8 +748,93 @@ class DiagnosticsService:
                 **cc_counts,
             )
 
+            # Slice 2 media attachments & placeholder repair jobs (never select storage_relpath or filenames)
+            media_counts = dict(awaiting_upload=0, stored=0, missing=0, too_large=0, failed=0)
+            media_thumbnail_only = 0
+            media_stored_bytes = 0
+            media_job_counts = dict(pending=0, placeholder=0, resolved=0, failed=0)
+            media_per_user: dict[str, dict] = {}
+
+            if self._table_exists(db, 'w2f_media_attachments'):
+                ma_where = 'WHERE user_id = %s' if scoped_user_id is not None else ''
+                ma_params = (scoped_user_id,) if scoped_user_id is not None else ()
+                ma_rows = db.execute(
+                    f'''SELECT user_id,
+                               COALESCE(SUM(CASE WHEN status = 'awaiting_upload' THEN 1 ELSE 0 END), 0) AS awaiting_upload_cnt,
+                               COALESCE(SUM(CASE WHEN status = 'stored' THEN 1 ELSE 0 END), 0) AS stored_cnt,
+                               COALESCE(SUM(CASE WHEN status = 'missing' THEN 1 ELSE 0 END), 0) AS missing_cnt,
+                               COALESCE(SUM(CASE WHEN status = 'too_large' THEN 1 ELSE 0 END), 0) AS too_large_cnt,
+                               COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed_cnt,
+                               COALESCE(SUM(CASE WHEN status = 'stored' AND thumbnail_only THEN 1 ELSE 0 END), 0) AS thumb_cnt,
+                               COALESCE(SUM(CASE WHEN status = 'stored' THEN byte_size ELSE 0 END), 0) AS stored_bytes
+                        FROM w2f_media_attachments
+                        {ma_where}
+                        GROUP BY user_id''',
+                    ma_params,
+                ).fetchall()
+                for r in ma_rows:
+                    uid = str(r['user_id'])
+                    awaiting_cnt = int(r['awaiting_upload_cnt'] or 0)
+                    stored_cnt = int(r['stored_cnt'] or 0)
+                    missing_cnt = int(r['missing_cnt'] or 0)
+                    too_large_cnt = int(r['too_large_cnt'] or 0)
+                    failed_cnt = int(r['failed_cnt'] or 0)
+                    thumb_cnt = int(r['thumb_cnt'] or 0)
+                    stored_b = int(r['stored_bytes'] or 0)
+                    media_counts['awaiting_upload'] += awaiting_cnt
+                    media_counts['stored'] += stored_cnt
+                    media_counts['missing'] += missing_cnt
+                    media_counts['too_large'] += too_large_cnt
+                    media_counts['failed'] += failed_cnt
+                    media_thumbnail_only += thumb_cnt
+                    media_stored_bytes += stored_b
+                    u_media = media_per_user.setdefault(
+                        uid,
+                        dict(stored=0, awaiting_upload=0, placeholder_jobs=0, stored_bytes=0),
+                    )
+                    u_media['stored'] += stored_cnt
+                    u_media['awaiting_upload'] += awaiting_cnt
+                    u_media['stored_bytes'] += stored_b
+
+            if self._table_exists(db, 'w2f_media_jobs'):
+                mj_where = 'WHERE user_id = %s' if scoped_user_id is not None else ''
+                mj_params = (scoped_user_id,) if scoped_user_id is not None else ()
+                mj_rows = db.execute(
+                    f'''SELECT user_id, status, COUNT(*) AS cnt
+                        FROM w2f_media_jobs
+                        {mj_where}
+                        GROUP BY user_id, status''',
+                    mj_params,
+                ).fetchall()
+                for r in mj_rows:
+                    uid = str(r['user_id'])
+                    st = r['status']
+                    cnt = int(r['cnt'] or 0)
+                    if st in media_job_counts:
+                        media_job_counts[st] += cnt
+                    if st == 'placeholder':
+                        u_media = media_per_user.setdefault(
+                            uid,
+                            dict(stored=0, awaiting_upload=0, placeholder_jobs=0, stored_bytes=0),
+                        )
+                        u_media['placeholder_jobs'] += cnt
+
+            media_summary = dict(
+                observed_at=observed_at,
+                total=sum(media_counts.values()),
+                **media_counts,
+                thumbnail_only=media_thumbnail_only,
+                stored_bytes=media_stored_bytes,
+                jobs=dict(total=sum(media_job_counts.values()), **media_job_counts),
+            )
+
             parts_queued = part_counts['pending'] + part_counts['sending'] + part_counts['retry']
-            jobs_queued = job_counts['pending'] + job_counts['sending'] + job_counts['retry']
+            jobs_queued = (
+                job_counts['pending']
+                + job_counts['awaiting_media']
+                + job_counts['sending']
+                + job_counts['retry']
+            )
 
             delivery_summary = dict(
                 observed_at=observed_at,
@@ -789,6 +874,7 @@ class DiagnosticsService:
                 contacts=contacts_summary,
                 bindings=bindings_summary,
                 delivery=delivery_summary,
+                media=media_summary,
                 chat_creations=chat_creations_summary,
                 storage=storage_summary,
             )
@@ -809,6 +895,7 @@ class DiagnosticsService:
                     u_binds = [b for b in binding_items if b['user_id'] == uid]
                     u_contacts = contacts_per_user.get(uid, dict(internal=0, external=0, archived=0, pending=0))
                     u_del = per_user_delivery.get(uid, dict(queued=0, sent=0, failed=0, needs_reconcile=0))
+                    u_media = media_per_user.get(uid, dict(stored=0, awaiting_upload=0, placeholder_jobs=0, stored_bytes=0))
                     per_user.append(dict(
                         user_id=uid,
                         display_name=u['display_name'],
@@ -833,6 +920,10 @@ class DiagnosticsService:
                         delivery_failed=u_del['failed'],
                         delivery_needs_reconcile=u_del['needs_reconcile'],
                         chat_creations_needs_reconcile=cc_per_user_reconcile.get(uid, 0),
+                        media_stored=u_media['stored'],
+                        media_awaiting_upload=u_media['awaiting_upload'],
+                        media_placeholder_jobs=u_media['placeholder_jobs'],
+                        media_stored_bytes=u_media['stored_bytes'],
                     ))
                 result['per_user'] = per_user
 
