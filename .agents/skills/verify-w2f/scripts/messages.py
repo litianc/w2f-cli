@@ -227,8 +227,8 @@ def launch():
         raise ValueError('This helper requires macOS/Linux and a Python executable path without whitespace')
     def git(*args):
         return subprocess.check_output(['git', *args], cwd=ROOT, text=True, timeout=10).strip()
-    if git('branch', '--show-current') in {'main', 'master', ''}:
-        raise ValueError('Use the v0.4.0 development branch checkout')
+    if not ((ROOT / 'client').is_dir() and (ROOT / 'w2f_protocol').is_dir()):
+        raise ValueError('Use a v0.4.0 checkout containing client/ and w2f_protocol/')
     token = secrets.token_hex(16)
     run = BASE / ('messages-' + token)
     run.mkdir(parents=True, mode=0o700)
