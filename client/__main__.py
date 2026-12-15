@@ -4,6 +4,9 @@ import json
 import sqlite3
 import sys
 
+from w2f_protocol import ingest, relay as wire
+
+from . import VERSION
 from .collector import CollectionError, Collector
 from .mac_service import register_mac_subparser, run_mac_command
 from .upload import Uploader
@@ -14,6 +17,8 @@ def main():
         if hasattr(pipe, 'reconfigure'):
             pipe.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description='v0.4.0 采集与端云上传 / v0.5 自托管配对')
+    parser.add_argument('--version', action='version', version=(
+        f"w2f legacy {VERSION} /api/v1 {ingest.VERSION} | self-hosted prototype {wire.API_PREFIX} {wire.PROTOCOL}"))
     parser.add_argument('--state-dir')
     sub = parser.add_subparsers(dest='command', required=True)
     init = sub.add_parser('init')
@@ -45,15 +50,19 @@ def main():
     for option in ('reader','account','probe-talker','url','ca-file'):
         register.add_argument('--'+option,required=True)
     register.add_argument('--code-file',help='私有 JSON 文件，只有 code 字段；省略时隐藏输入')
-    if sys.platform != 'win32':
-        from client import pairing
-        pairing.register(sub)
-        relay = sub.add_parser("relay", help="按 v0.5 白名单同步增量文本，默认单轮")
-        relay.add_argument("--interval", type=int, help="持续运行的轮间秒数")
-        relay.add_argument("--rounds", type=int, help="指定持续运行的轮数")
-        relay.add_argument("--cleanup-only", action="store_true", help="离线清理到期待投")
+    from client import pairing
+    pairing.register(sub)
+    relay = sub.add_parser("relay", help="按 v0.5 白名单同步增量文本，默认单轮")
+    relay.add_argument("--interval", type=int, help="持续运行的轮间秒数")
+    relay.add_argument("--rounds", type=int, help="指定持续运行的轮数")
+    relay.add_argument("--cleanup-only", action="store_true", help="离线清理到期待投")
     register_mac_subparser(sub)
     a = parser.parse_args()
+    if a.command == 'relay':
+        if a.interval is not None and not 1 <= a.interval <= 3600:
+            relay.error('--interval 必须是 1 至 3600 的整数')
+        if a.rounds is not None and (a.rounds < 1 or a.interval is None):
+            relay.error('--rounds 必须是正整数并与 --interval 一起使用')
     if a.command == 'mac':
         return run_mac_command(a)
     if not a.state_dir:

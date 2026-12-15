@@ -376,6 +376,11 @@ class TenantAccess(unittest.TestCase):
         self.assertEqual(probe().status_code, 409)
         self.assertEqual(self.mock.count_requests(path_prefix="/open-apis/auth", app_id=app), 1)
 
+    def test_tenant_ready_identifies_relay_protocol(self):
+        response = self.client.get("/health/ready")
+        self.assertEqual(response.json(), dict(status="ok", api="/api/v05", protocol="relay-v1/snapshot-check-v1"))
+        self.assertEqual(response.headers["X-W2F-Relay"], response.json()["protocol"])
+
     def test_mode_fences_and_legacy_cipher(self):
         self.assertEqual(self.client.get("/health/ready").status_code, 200)
         legacy = replace(self.settings, environment="v040-ci", master_key_file=None)

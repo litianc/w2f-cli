@@ -13,7 +13,7 @@ import time
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from client import pairing
+from client import device_state, pairing
 from client.collector import CollectionError, Collector
 from w2f_protocol.media import is_ordinary_text, parse_reply_metadata
 from w2f_protocol.relay import encode, fingerprint, LIFETIME, MAX_PARTS, MESSAGE_ID, PART_BYTES
@@ -272,10 +272,7 @@ def rotate(db, path, root, args, bindings, stats):
 def tick(root, args):
     if not (root/"pairing.json").is_file():
         raise ValueError()
-    path = root/"relay.sqlite3"
-    os.close(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
-    if path.stat().st_mode & 0o077:
-        raise ValueError()
+    path = device_state.database_path(root)
     stats = dict.fromkeys("initialized delivered retry expired failed unknown received absent".split(), 0)
     with closing(connect(path)) as db:
         db.executescript(SCHEMA)
@@ -289,7 +286,7 @@ def tick(root, args):
 def run(args):
     if ((args.interval is not None and not 1 <= args.interval <= 3600)
             or (args.rounds is not None and (args.rounds < 1 or args.interval is None))):
-        raise ValueError()
+        raise CollectionError("invalid_arguments", "请核对 --interval 和 --rounds")
     remaining = args.rounds if args.interval else 1
     while True:
         try:

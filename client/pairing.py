@@ -1,10 +1,9 @@
 """Isolated v0.5 device authorization. No legacy state or archive calls."""
 from datetime import datetime, timezone
-import fcntl
+import hashlib
 import hmac
 import http.client
 import json
-import os
 from pathlib import Path
 import re
 import secrets
@@ -14,30 +13,32 @@ import urllib.error
 import urllib.request
 import uuid
 
+from client import device_state
 from client.collector import CollectionError
-from client.enroll import save as atomic_save
-from client.upload import NoRedirect, prepare_endpoint, private_json, private_write
+from client.device_state import atomic_write, private_json, read_private
+from client.upload import NoRedirect, endpoint_material
+from w2f_protocol.relay import API_PREFIX, HEADER, PROTOCOL, encode
 
 
 def device_key(path):
-    key = path.with_name("device.key")
-    if key.is_symlink() or key.stat().st_mode & 0o077:
-        raise ValueError()
-    return key.read_bytes()
+    key = read_private(path.with_name("device.key"))
+    if len(key) != 32:
+        raise device_state.unsafe()
+    return key
 
 
 def save(path, state):
     # Keep credentials out of even the short-lived atomic replacement file.
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     key = path.with_name("device.key")
-    if not key.exists():
-        private_write(key, secrets.token_bytes(32))
+    if not path.exists() or not key.exists():
+        atomic_write(key, secrets.token_bytes(32))
     cipher = AESGCM(device_key(path))
     sealed = dict(state, sealed=True)
     for field in ("token", "local_key"):
         nonce = secrets.token_bytes(12)
         sealed[field] = (nonce + cipher.encrypt(nonce, state[field].encode(), field.encode())).hex()
-    atomic_save(path, sealed)
+    atomic_write(path, encode(sealed))
 
 
 def load(path):
@@ -85,23 +86,31 @@ def context(reader):
 
 
 def request(root, state, path, **data):
-    context = ssl.create_default_context(cafile=str(root / state["ca"]))
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
-                                          urllib.request.HTTPSHandler(context=context))
     method = {"device": "DELETE", "device/sources": "PUT"}.get(path, "POST")
-    req = urllib.request.Request(state["url"] + "/api/v05/" + path,
+    req = urllib.request.Request(state["url"] + API_PREFIX + "/" + path,
                                  data=json.dumps(data).encode() if data else None, method=method,
                                  headers={"Content-Type": "application/json",
                                           "Authorization": "Device " + state["token"]})
+    return exchange(trusted_ca(root, state), req)
+
+
+def exchange(ca, req):
+    context = ssl.create_default_context(cadata=ca.decode("ascii"))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(),
+                                         urllib.request.HTTPSHandler(context=context))
     try:
         with opener.open(req, timeout=15) as response:
             raw = response.read(16385)
-            if response.status != 200 or len(raw) > 16384:
+            if response.status != 200 or not raw or len(raw) > 16384:
                 raise ValueError()
+            if response.headers.get(HEADER) != PROTOCOL:
+                raise CollectionError("protocol_mismatch", "服务端中继协议不匹配，请核对端云版本")
             return json.loads(raw)
     except urllib.error.HTTPError as error:
         error.close()
         if error.code == 401:
+            if error.headers.get(HEADER) != PROTOCOL:
+                raise CollectionError("protocol_mismatch", "服务端中继协议不匹配，请核对端云版本")
             raise CollectionError("device_unauthorized", "设备尚未配对或授权已失效") from None
         if 500 <= error.code < 600:
             raise CollectionError("pairing_unconfirmed", "服务暂不可用，已暂停") from None
@@ -155,18 +164,44 @@ def accept(path, state, body):
     return dict(result, sources=state["sources"])
 
 
+def trusted_ca(root, state):
+    name = state["ca"]
+    if not re.fullmatch(r"cloud-ca-[a-f0-9]{64}\.pem", name):
+        raise device_state.unsafe()
+    ca = read_private(root / name)
+    if name != "cloud-ca-" + hashlib.sha256(ca).hexdigest() + ".pem":
+        raise device_state.unsafe()
+    return ca
+
+
 def synchronize(root, args, *, identities=None):
     path = root / "pairing.json"
     new = not path.exists()
     if new:
-        if args.command != "pair" or any(root.iterdir()):
+        if args.command != "pair":
             raise ValueError()
         reader = Path(args.reader)
         if not reader.is_absolute() or not reader.is_file():
             raise ValueError()
         proof = ticket(args.code_file)
+        endpoint, ca = endpoint_material(args.url, args.ca_file)
+        # A crash before the first atomic proof may leave a key, pinned CA
+        # and private staging files. No pairing POST was issued at this point.
+        allowed = {"device.key", endpoint["ca"], device_state.backend().lock_name}
+        for item in root.iterdir():
+            if (item.name not in allowed
+                    and not re.fullmatch(r"\.w2f-[a-z0-9_]+\.tmp", item.name)):
+                raise device_state.unsafe()
+        # Verify the tenant endpoint without sending the ticket or any device secret.
+        ready = exchange(ca, urllib.request.Request(endpoint["url"] + "/health/ready"))
+        if (not isinstance(ready, dict) or ready.get("status") != "ok"
+                or ready.get("api") != API_PREFIX or ready.get("protocol") != PROTOCOL):
+            raise CollectionError("protocol_mismatch", "服务端中继协议不匹配，请核对端云版本")
         account, _ = context(reader)
-        state = dict(prepare_endpoint(root, args.url, args.ca_file), reader=str(reader.resolve()),
+        if not (root / endpoint["ca"]).exists():
+            atomic_write(root / endpoint["ca"], ca)
+        trusted_ca(root, endpoint)
+        state = dict(endpoint, reader=str(reader.resolve()),
                      token=secrets.token_urlsafe(32), local_key=secrets.token_hex(32),
                      pairing_id=proof["pairing_id"], sources=[], bindings=[], pending_sources=False)
         state["account_ref"] = reference(state, "account", account)
@@ -174,11 +209,14 @@ def synchronize(root, args, *, identities=None):
         save(path, state)
     else:
         state = load(path)
+        trusted_ca(root, state)
         if args.command == "pair":
-            endpoint = prepare_endpoint(root, args.url, args.ca_file)
+            endpoint, _ = endpoint_material(args.url, args.ca_file)
             if (any(endpoint[k] != state[k] for k in endpoint)
                     or str(Path(args.reader).resolve()) != state["reader"]):
                 raise CollectionError("pairing_conflict", "请使用原服务地址、CA 和读取器")
+        if args.command == "pair-sources":
+            consent = private_json(args.consent_file)
         # No previous binding is active while offline or if validation fails.
         state["bindings"] = []
         save(path, state)
@@ -199,7 +237,6 @@ def synchronize(root, args, *, identities=None):
         if args.command == "pair-sources":
             if "device_id" not in state:
                 raise CollectionError("pairing_unconfirmed", "请先完成设备配对")
-            consent = private_json(args.consent_file)
             if (not isinstance(consent, list) or len(consent) > 10 or len(set(consent)) != len(consent)
                     or any(g not in groups for g in consent)):
                 raise CollectionError("invalid_consent", "仅可明确选择当前账号可见的群，最多十个")
@@ -232,18 +269,9 @@ def synchronize(root, args, *, identities=None):
 
 def run(args):
     root = Path(args.state_dir).expanduser()
-    if not root.is_absolute() or root.is_symlink():
-        raise ValueError()
-    if args.command == "pair":
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if root.stat().st_mode & 0o077 or (root / "collector.sqlite3").exists() or (root / "cloud.json").exists():
-        raise CollectionError("pairing_directory", "请使用独立的私有目录")
-    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    # A retry after a lost response need not have the original ticket.
+    with device_state.locked(root, create=args.command == "pair", before_create=lambda: ticket(args.code_file)):
         if args.command == "relay":
             from client.relay import tick
             return tick(root, args)
         return synchronize(root, args)
-    finally:
-        os.close(fd)

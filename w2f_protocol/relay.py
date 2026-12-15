@@ -3,6 +3,12 @@ import hmac
 import json
 import re
 
+API_PREFIX = "/api/v05"
+VERSION = "relay-v1"
+CAPABILITY = "snapshot-check-v1"
+HEADER = "X-W2F-Relay"
+PROTOCOL = f"{VERSION}/{CAPABILITY}"
+
 PART_BYTES = 1024
 MAX_PARTS = 256
 LIFETIME = 600
@@ -15,4 +21,4 @@ def encode(value):
 
 def fingerprint(token, identity, text):
     # A database dump must not enable guessing short messages from a public hash.
-    return hmac.digest(token.encode(), encode(["relay-v1", identity, text]), "sha256").hex()
+    return hmac.digest(token.encode(), encode([VERSION, identity, text]), "sha256").hex()

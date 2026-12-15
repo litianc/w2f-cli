@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import psycopg
 
 from cloud import tenant_pairing as pairing, tenant_relay, tenant_schedule
-from w2f_protocol.relay import MAX_PARTS, PART_BYTES
+from w2f_protocol.relay import API_PREFIX, HEADER, MAX_PARTS, PART_BYTES, PROTOCOL
 from cloud.store import StoreError
 from cloud.tenant_access import Tenant, TenantAccessStore
 from cloud.tenant_preflight import ProbeTransport
@@ -149,7 +149,7 @@ def create_tenant_app(settings):
             await task
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False, lifespan=lifespan)
-    api = APIRouter(prefix="/api/v05")
+    api = APIRouter(prefix=API_PREFIX)
     basic = HTTPBasic(auto_error=False)
 
     @app.middleware("http")
@@ -157,7 +157,7 @@ def create_tenant_app(settings):
         try:
             if request.scope["query_string"]:
                 raise StoreError("invalid_request", 422)
-            if request.url.path.startswith("/api/v05/") and request.method in ("POST", "PUT"):
+            if request.url.path.startswith(API_PREFIX + "/") and request.method in ("POST", "PUT"):
                 if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
                     raise StoreError("json_required", 415)
                 size = request.headers.get("content-length", "")
@@ -171,6 +171,7 @@ def create_tenant_app(settings):
         except Exception:
             # Suppress untrusted parser/transport errors before the ASGI logger.
             result = JSONResponse({"error": "unavailable"}, status_code=503)
+        result.headers[HEADER] = PROTOCOL
         result.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                                "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY"})
         return result
@@ -186,7 +187,7 @@ def create_tenant_app(settings):
     @app.get("/health/ready")
     def ready():
         store.health()
-        return {"status": "ok"}
+        return {"status": "ok", "api": API_PREFIX, "protocol": PROTOCOL}
 
     def admin(request: Request, credentials: HTTPBasicCredentials | None = Depends(basic)):
         if not credentials:

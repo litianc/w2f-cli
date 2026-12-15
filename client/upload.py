@@ -43,7 +43,7 @@ def private_write(path, content):
         os.fsync(output.fileno())
 
 
-def prepare_endpoint(root, url, ca_file):
+def endpoint_material(url, ca_file):
     parsed = urllib.parse.urlsplit(url)
     if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
             or parsed.path not in ('', '/') or parsed.query or parsed.fragment):
@@ -51,14 +51,19 @@ def prepare_endpoint(root, url, ca_file):
     ca = Path(ca_file).read_bytes()
     ssl.create_default_context(cadata=ca.decode('ascii'))
     ca_name = 'cloud-ca-' + hashlib.sha256(ca).hexdigest() + '.pem'
-    ca_path = root / ca_name
+    return dict(url=url.rstrip('/'), ca=ca_name), ca
+
+
+def prepare_endpoint(root, url, ca_file):
+    endpoint, ca = endpoint_material(url, ca_file)
+    ca_path = root / endpoint['ca']
     if ca_path.is_symlink():
         raise ValueError('Private CA cannot be a symlink')
     if not ca_path.exists():
         private_write(ca_path, ca)
     elif ca_path.read_bytes() != ca:
         raise ValueError('Private CA changed')
-    return dict(url=url.rstrip('/'), ca=ca_name)
+    return endpoint
 
 
 class Uploader:
