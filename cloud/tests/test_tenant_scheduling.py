@@ -237,9 +237,11 @@ class Boundaries(RelayFixture):
     def test_independent_database_sessions_hold_caps_across_commit(self):
         from cloud.tenant_schedule import Scope, permits
 
+        sessions = []
         with ExitStack() as held:
             def acquire(t, a, c):
                 db = held.enter_context(self.store.connection())
+                sessions.append(db.info.backend_pid)
                 ok = permits(db, Scope(t, a, c, str(uuid.uuid4())))
                 db.commit()
                 if not ok:
@@ -257,6 +259,14 @@ class Boundaries(RelayFixture):
                 self.assertTrue(acquire(f"t{i}", f"a{i}", f"c{i}"))
             self.assertFalse(acquire("new", "new", "new"))
         with self.store.connection() as db:
+            # Closing a client socket does not wait for PostgreSQL backend teardown.
+            # Observe release of these sessions' locks before the single new attempt.
+            deadline = time.monotonic() + 2
+            while db.execute("SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=ANY(%s)",
+                             (sessions,)).fetchone():
+                if time.monotonic() >= deadline:
+                    self.fail("Closed test sessions retained advisory locks")
+                time.sleep(.01)
             self.assertTrue(permits(db, Scope("t", "a", "1", "again")))
 
     def test_idle_cleanup_during_long_retry_and_cli_interval(self):

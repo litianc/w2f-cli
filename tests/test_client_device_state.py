@@ -130,6 +130,18 @@ with locked(Path(sys.argv[1]), create=True):
             self.assertEqual(list(self.root.glob('*.tmp')), [])
             atomic_write(path, b'third')
             self.assertEqual(path.read_bytes(), b'third')
+            if os.name == 'nt':
+                import win32security as security
+                from client.device_state import backend, database_path
+                owner = backend().owner
+                for item in (path, database_path(self.root)):
+                    sd = security.GetFileSecurity(str(item), security.OWNER_SECURITY_INFORMATION |
+                                                  security.DACL_SECURITY_INFORMATION)
+                    self.assertEqual(sd.GetSecurityDescriptorOwner(), owner)
+                    self.assertTrue(sd.GetSecurityDescriptorControl()[0] & 0x1000)  # protected DACL
+                    acl = sd.GetSecurityDescriptorDacl()
+                    self.assertEqual(acl.GetAceCount(), 1)
+                    self.assertEqual(acl.GetAce(0)[2], owner)
 
     def test_unsafe_directory_and_files_refused_before_writes(self):
         from client.device_state import locked, atomic_write
