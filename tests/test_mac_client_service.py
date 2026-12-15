@@ -1,6 +1,7 @@
 """Isolated unit and CLI integration tests for Mac service, LaunchAgent, lock, uninstall, and doctor."""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -110,6 +111,7 @@ class FakeLaunchctl:
         return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
 
 
+@unittest.skipIf(sys.platform == 'win32', 'Mac service tests require POSIX locks and process semantics')
 class MacServiceTestBase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='w2f-mac-test-')
@@ -567,7 +569,7 @@ class ResidentLoopAndSignalTests(MacServiceTestBase):
         self.assertFalse(lock_after['locked'])
         self.assertFalse(lock_after['stale'])
 
-        with sqlite3.connect(self.state_dir / 'collector.sqlite3') as conn:
+        with closing(sqlite3.connect(self.state_dir / 'collector.sqlite3')) as conn:
             self.assertEqual(conn.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
         self.assertEqual(Collector(self.state_dir).status()['pending_count'], 3)
 
@@ -876,16 +878,25 @@ class DoctorAndInstallerTests(MacServiceTestBase):
         self.assertFalse(bad['ok'])
 
     def test_install_mac_client_sh_syntax_and_dry_run_smoke(self):
-        installer = ROOT / 'scripts' / 'install_mac_client.sh'
-        syntax = subprocess.run(['/bin/bash', '-n', str(installer)], capture_output=True, text=True)
+        # Run only fixed fixture scripts. The QA guard must still reject a general shell.
+        source = (ROOT / 'scripts' / 'install_mac_client.sh').read_bytes()
+        scripts = self.root / 'scripts'
+        scripts.mkdir()
+        lint = scripts / 'syntax.sh'
+        lint.write_bytes(b'#!/bin/bash -n\n' + source)
+        lint.chmod(0o700)
+        syntax = subprocess.run([str(lint)], capture_output=True, text=True, timeout=15)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
+        installer = scripts / 'install_mac_client.sh'
+        installer.write_bytes(source)
+        installer.chmod(0o700)
         smoke_state = self.root / 'smoke' / 'state'
         smoke_venv = self.root / 'smoke' / 'venv'
         smoke_plist = self.root / 'smoke' / 'LaunchAgents'
         res = subprocess.run(
             [
-                '/bin/bash', str(installer),
+                str(installer),
                 '--dry-run',
                 '--profile', 'smoke',
                 '--state-dir', str(smoke_state),
@@ -895,6 +906,7 @@ class DoctorAndInstallerTests(MacServiceTestBase):
                 '--reader', str(self.reader),
             ],
             cwd=ROOT,
+            env={**self.env, 'PYTHONPATH': os.pathsep.join(filter(None, [self.env.get('PYTHONPATH'), str(ROOT)]))},
             capture_output=True,
             text=True,
             encoding='utf-8',

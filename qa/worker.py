@@ -18,6 +18,19 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # An explicit supported-platform contract, never a blanket waiver for skips.
 PLATFORM_EXCLUSIONS = {
+    # Keep Mac service skips explicit. New tests require separate platform review.
+    'test_mac_client_service.SingleInstanceLockTests.test_in_process_contention_and_clean_release': {'win32'},
+    'test_mac_client_service.SingleInstanceLockTests.test_stale_lock_inspection_and_recovery': {'win32'},
+    'test_mac_client_service.LaunchAgentLifecycleTests.test_install_preserves_venv_symlink_and_allows_subsequent_init': {'win32'},
+    'test_mac_client_service.LaunchAgentLifecycleTests.test_start_stop_autostart_status_and_dry_run': {'win32'},
+    'test_mac_client_service.LaunchAgentLifecycleTests.test_stop_signals_foreign_lock_holder_and_uninstall_preserves_all_local_data': {'win32'},
+    'test_mac_client_service.ResidentLoopAndSignalTests.test_requires_enrollment_unless_local_only': {'win32'},
+    'test_mac_client_service.ResidentLoopAndSignalTests.test_subprocess_collect_contention_and_graceful_sigterm': {'win32'},
+    'test_mac_client_service.ResidentLoopAndSignalTests.test_attention_error_stops_cleanly_and_retryable_uses_backoff': {'win32'},
+    'test_mac_client_service.ResidentLoopAndSignalTests.test_stop_event_during_collect_skips_upload_and_cli_state_dir_positions': {'win32'},
+    'test_mac_client_service.DoctorAndInstallerTests.test_doctor_json_human_and_strict_secret_redaction': {'win32'},
+    'test_mac_client_service.DoctorAndInstallerTests.test_doctor_cloud_https_probe_with_mocked_opener': {'win32'},
+    'test_mac_client_service.DoctorAndInstallerTests.test_install_mac_client_sh_syntax_and_dry_run_smoke': {'win32'},
     'test_realtime_wakeup.ReaderWakeupTest.test_rion_watch_wakes_worker_on_new_row': {'win32'},
     # ScheduledTasks autostart is a Windows-only product surface (agents/autostart.py
     # guards task_register/task_unregister with os.name checks); the commands
@@ -126,7 +139,7 @@ class EvidenceResult(unittest.TestResult):
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
         if sys.platform in PLATFORM_EXCLUSIONS.get(test.id(), set()):
-            self.record(test, 'not_applicable', reason='POSIX Rion watch does not apply to Windows; WDA/SSE has separate coverage.')
+            self.record(test, 'not_applicable', reason='This check does not apply to the current platform.')
         else:
             self.record(test, 'blocked', reason='Test skipped; platform or optional dependency needs review.')
 

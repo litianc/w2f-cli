@@ -1,12 +1,13 @@
 """Public CLI proof of durable collection with a synthetic reader executable."""
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+
+from tests.client_fixture import make_reader
 
 ROOT = Path(__file__).resolve().parents[1]
 READER = '''
@@ -38,17 +39,7 @@ class ClientCollection(unittest.TestCase):
         self.state = self.root / 'client-state'
         self.source = self.root / 'source.json'
         self.source.write_text('[]', encoding='utf-8')
-        self.env = {**os.environ, 'CLIENT_TEST_SOURCE': str(self.source)}
-        reader = self.root / 'reader'
-        if os.name == 'nt':
-            script = reader.with_suffix('.py')
-            script.write_text(READER, encoding='utf-8')
-            reader = reader.with_suffix('.cmd')
-            reader.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding='utf-8')
-        else:
-            reader.write_text(f'#!{sys.executable}\n' + READER, encoding='utf-8')
-            reader.chmod(0o700)
-        self.reader = reader
+        self.reader, self.env = make_reader(self.root, READER, CLIENT_TEST_SOURCE=str(self.source))
 
     def command(self, *args, ok=True):
         result = subprocess.run([sys.executable, '-m', 'client', '--state-dir', str(self.state), *args],
