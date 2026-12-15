@@ -1,5 +1,7 @@
 """Five receipt-based checks. Never return platform bodies, identifiers or exception text."""
 import base64
+from email.utils import parsedate_to_datetime
+import math
 import json
 import re
 import uuid
@@ -7,11 +9,34 @@ import uuid
 from cloud.feishu import DeliveryError, Feishu, PERMISSION_CODES
 
 
+def retry_after(value, now):
+    try:
+        if value.isascii() and value.isdigit():
+            digits = value.lstrip("0")
+            # Keep hostile fields within PostgreSQL timestamp arithmetic.
+            return 10**12 if len(digits) > 12 else max(1, int(digits or "0"))
+        return max(1, math.ceil(parsedate_to_datetime(value).timestamp() - now))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 5
+
+
+class Throttled(DeliveryError):
+    def __init__(self, scope, delay):
+        super().__init__("rate_limited", "retry", delay)
+        self.scope = scope
+
+
 class ProbeTransport(Feishu):
     def _request(self, path, *args, **kwargs):
         # Preserve explicit permission errors even for legacy methods which
         # normally collapse them to an ambiguous send or authentication error.
         status, body, headers = super()._request(path, *args, **kwargs)
+        code = body.get("code")
+        if status == 429 or (type(code) is int and code in (230020, 99991400) and status < 500):
+            level = headers.get("X-RateLimit-Scope")
+            if level not in ("tenant", "application", "chat"):
+                level = "chat" if code == 230020 else "application"
+            raise Throttled(level, retry_after(headers.get("Retry-After", "").strip(), self.clock()))
         if type(body.get("code")) is int and body["code"] in PERMISSION_CODES:
             raise DeliveryError("permission_denied", "failed")
         if path.endswith("/internal") and body.get("code") == 0:

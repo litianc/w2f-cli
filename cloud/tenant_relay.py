@@ -1,8 +1,11 @@
-"""Synchronous tenant relay. Only identifiers, fingerprints and outcomes cross the DB boundary."""
+"""Bounded tenant relay. Only identifiers, fingerprints and outcomes cross the DB boundary."""
 import json
 import uuid
 
-from cloud import tenant_pairing as pairing
+import anyio
+
+from cloud import tenant_pairing as pairing, tenant_schedule as schedule
+from cloud.tenant_preflight import Throttled
 from cloud.feishu import DeliveryError
 from cloud.store import StoreError
 from cloud.tenant_access import digest
@@ -28,17 +31,22 @@ UPDATE access_schema SET version=3;
 
 def cleanup(store):
     with store.connection() as db:
+        db.execute("DELETE FROM access_budgets WHERE refilled_at<=clock_timestamp()")
+        db.execute("DELETE FROM access_cooldowns WHERE resume_at<=clock_timestamp()")
+        db.execute("""UPDATE access_relay SET state='expired',retry_at=NULL
+            WHERE state IN ('received','retry') AND expires<=extract(epoch FROM clock_timestamp())""")
         db.execute("""UPDATE access_relay SET alias=NULL WHERE alias IS NOT NULL
             AND created_at<=clock_timestamp()-interval '10 minutes'""")
         db.execute("""DELETE FROM access_relay
             WHERE created_at<=clock_timestamp()-interval '24 hours'""")
 
 
-def authorization(db, token, item):
-    # Same tenant lock as B, recheck all mutable conditions after lock acquisition.
+def authorization(db, token, item, *, sending=False):
+    # Shared resource locks at the actual write fence conflict with revocation
+    # but allow unrelated sends on the same device/application.
     hashed = digest(token)
     owner = db.execute("""SELECT t.id FROM access_tenants t JOIN access_devices d ON d.tenant_id=t.id
-        WHERE d.token_hash=%s FOR UPDATE OF t""", (hashed,)).fetchone()
+        WHERE d.token_hash=%s""", (hashed,)).fetchone()
     if not owner:
         raise StoreError("device_unauthorized", 401)
     row = db.execute("""SELECT a.*,b.chat_id,extract(epoch FROM clock_timestamp()) AS now
@@ -46,11 +54,12 @@ def authorization(db, token, item):
         JOIN access_apps a ON a.tenant_id=b.tenant_id AND a.id=b.application_id
         WHERE d.tenant_id=%s AND d.token_hash=%s AND d.account_ref=%s AND d.enabled AND a.enabled
         AND d.expires_at>clock_timestamp() AND b.enabled AND b.expires_at>clock_timestamp()
-        AND b.id=%s AND b.source_ref=%s AND b.source_ref=ANY(d.sources)""",
+        AND b.id=%s AND b.source_ref=%s AND b.source_ref=ANY(d.sources)"""
+        + (" FOR SHARE OF d,a,b NOWAIT" if sending else ""),
         (owner["id"], hashed, item["account_ref"], item["binding_id"], item["source_ref"])).fetchone()
     if not row:
         raise StoreError("binding_unauthorized", 403)
-    if item["expires"] > row["now"] + LIFETIME + 30:
+    if item.get("expires", 0) > row["now"] + LIFETIME + 30:
         raise StoreError("invalid_deadline", 422)
     return row
 
@@ -71,7 +80,15 @@ def inspect(db, app, item, key):
         return receipt(item, "expired")
     if row:
         return receipt(item, row["state"], retryable=row["state"] == "received" or bool(row["due"]))
-    if item["part"]:
+    if not item["part"]:
+        # Reject overtaking the live head, even from another CLI instance.
+        if db.execute("""SELECT 1 FROM access_relay r WHERE tenant_id=%s AND binding_id=%s
+            AND expires>extract(epoch FROM clock_timestamp()) AND (state<>'delivered' OR
+            (part<total-1 AND NOT EXISTS (SELECT 1 FROM access_relay tail
+             WHERE (tail.tenant_id,tail.binding_id,tail.event)=(r.tenant_id,r.binding_id,r.event)
+             AND tail.part=r.total-1 AND tail.state='delivered'))) LIMIT 1""", key[:2]).fetchone():
+            raise StoreError("relay_order", 409)
+    else:
         prior = db.execute("""SELECT total,expires,alias,state FROM access_relay
             WHERE tenant_id=%s AND binding_id=%s AND event=%s AND part=%s""",
             (*key[:3], item["part"]-1)).fetchone()
@@ -81,11 +98,7 @@ def inspect(db, app, item, key):
     return receipt(item, "absent", retryable=True)
 
 
-def deliver(db, settings, app, item, key, text):
-    # Never trust a Feishu target, reply ID or app identity supplied by a device.
-    if not pairing.verify_target(settings, app, app["chat_id"]):
-        db.execute("UPDATE access_bindings SET enabled=false WHERE tenant_id=%s AND id=%s", key[:2])
-        return "failed", None, None
+def envelope(db, app, item, key, text):
     payload = dict(receive_id=app["chat_id"], msg_type="text",
                    content=json.dumps(dict(text=text), ensure_ascii=False),
                    uuid=str(uuid.uuid5(uuid.UUID(item["binding_id"]), f"{item['event']}:{item['part']}")))
@@ -97,48 +110,115 @@ def deliver(db, settings, app, item, key, text):
             (*key[:2], item["parent"], item["parent"])).fetchone()
         if parent:
             payload["reply_to_message_id"] = parent["message_id"]
-    try:
-        transport, token = pairing.transport_for(settings, app)
-        # Revocation takes this same lock. Recheck the clock after external probes.
-        if not db.execute("""SELECT 1 FROM access_bindings b JOIN access_devices d ON b.device_id=d.id
-            WHERE b.tenant_id=%s AND b.id=%s AND least(d.expires_at,b.expires_at)>clock_timestamp()
-            AND extract(epoch FROM clock_timestamp())<%s""", (*key[:2], item["expires"])).fetchone():
-            return "expired", None, None
-        return "delivered", transport.send(payload, token), None
-    except DeliveryError as error:
-        if error.code == "rate_limited":
-            return "retry", None, error.retry_after
-        return ("failed" if error.outcome == "failed" else "unknown"), None, None
+    return payload
 
 
-def process(store, token, item):
-    text = item.pop("text", None)
-    if item["part"] >= item["total"] or (text is not None and (
-            len(text.encode()) > PART_BYTES or fingerprint(
-                token, {k: v for k, v in item.items() if k != "digest"}, text) != item["digest"])):
-        raise StoreError("invalid_fragment", 422)
+def defer(item, seconds):
+    result = receipt(item, "retry") if "event" in item else {"state": "retry"}
+    result["retry_after"] = max(1, min(LIFETIME, seconds))
+    return result
+
+
+def prepare(store, token, item, submit):
     with store.connection() as db:
         app = authorization(db, token, item)
-        key = (app["tenant_id"], item["binding_id"], item["event"], item["part"])
-        observed = inspect(db, app, item, key)
-        if text is None or not observed["retryable"]:
-            return observed
-        if observed["state"] == "absent":
-            db.execute("""INSERT INTO access_relay(tenant_id,binding_id,event,part,total,alias,digest,expires,state)
-                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,'received')""",
-                (*key, item["total"], item["alias"], item["digest"], item["expires"]))
-    # A crash before this commit leaves a safe received intent. Afterwards even
-    # a lost database connection during send must never authorize another send.
+        scope = schedule.Scope.of(app, item)
+        if "event" in item:
+            key = (scope.tenant, scope.binding, item["event"], item["part"])
+            if submit:
+                # Short per-binding critical section. No external calls here.
+                db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (scope.binding,))
+            observed = inspect(db, app, item, key)
+            if not observed["retryable"]:
+                return observed
+            if delay := schedule.remaining(db, scope):
+                return defer(item, delay)
+            if not submit:
+                return observed
+            if observed["state"] == "absent":
+                db.execute("""INSERT INTO access_relay(tenant_id,binding_id,event,part,total,alias,digest,expires,state)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,'received')""",
+                    (*key, item["total"], item["alias"], item["digest"], item["expires"]))
+        return scope
+
+
+def execute(store, scope, token, item, text):
+    key = (scope.tenant, scope.binding, item.get("event"), item.get("part"))
     with store.connection() as db:
+        if not schedule.permits(db, scope):
+            return defer(item, 1)
         app = authorization(db, token, item)
+        if text is not None:
+            observed = inspect(db, app, item, key)
+            if not observed["retryable"]:
+                return observed
+        if delay := schedule.remaining(db, scope):
+            return defer(item, delay)
+        if not schedule.charge(db, scope):
+            return defer(item, 1)
+        db.commit()  # No transaction or row lock while checking the external target.
+        try:
+            verified = pairing.checked_transport(store.settings, app, app["chat_id"])
+        except Throttled as error:
+            schedule.pause(db, scope, error.scope, error.retry_after)
+            return defer(item, error.retry_after)
+        except DeliveryError as error:
+            if error.outcome == "retry":
+                schedule.pause(db, scope, "chat", error.retry_after)
+                return defer(item, error.retry_after)
+            verified = None
+        if not verified:
+            db.execute("UPDATE access_bindings SET enabled=false WHERE tenant_id=%s AND id=%s", key[:2])
+            if text is not None:
+                db.execute("""UPDATE access_relay SET state='failed',retry_at=NULL
+                    WHERE tenant_id=%s AND binding_id=%s AND event=%s AND part=%s""", key)
+                return receipt(item, "failed")
+            return {"state": "failed"}
+
+        app = authorization(db, token, item)
+        if delay := schedule.remaining(db, scope):
+            return defer(item, delay)
+        if text is None:
+            return {"state": "ready"}
         observed = inspect(db, app, item, key)
         if not observed["retryable"]:
             return observed
+        payload = envelope(db, app, item, key, text)
         db.execute("""UPDATE access_relay SET state='unknown',retry_at=NULL
             WHERE tenant_id=%s AND binding_id=%s AND event=%s AND part=%s""", key)
-    with store.connection() as db:
-        app = authorization(db, token, item)
-        state, message, delay = deliver(db, store.settings, app, item, key, text)
+        db.commit()  # Any crash from this point on must suppress replay.
+        app = authorization(db, token, item, sending=True)
+        message = None
+        delay = schedule.remaining(db, scope) or None
+        if item["expires"] <= app["now"]:
+            state, delay = "expired", None
+        elif delay:
+            state = "retry"
+        else:
+            transport, access = verified
+            try:
+                message = transport.send(payload, access)
+                state = "delivered"
+            except Throttled as error:
+                state, delay = "retry", error.retry_after
+                schedule.pause(db, scope, error.scope, delay)
+            except DeliveryError as error:
+                state = "failed" if error.outcome == "failed" else "unknown"
         db.execute("""UPDATE access_relay SET state=%s,message_id=%s,retry_at=clock_timestamp()+%s*interval '1 second'
             WHERE tenant_id=%s AND binding_id=%s AND event=%s AND part=%s""", (state, message, delay, *key))
-        return receipt(item, state, message)
+        return defer(item, delay) if state == "retry" else receipt(item, state, message)
+
+
+async def process(store, admission, token, item):
+    text = item.pop("text", None)
+    if "event" in item and (item["part"] >= item["total"] or (text is not None and (
+            len(text.encode()) > PART_BYTES or fingerprint(
+                token, {k: v for k, v in item.items() if k != "digest"}, text) != item["digest"]))):
+        raise StoreError("invalid_fragment", 422)
+    result = await admission.read(prepare, store, token, item, text is not None)
+    if not isinstance(result, schedule.Scope):
+        return result
+    async with admission.slot(result) as admitted:
+        if not admitted:
+            return defer(item, 1)
+        return await anyio.to_thread.run_sync(execute, store, result, token, item, text)

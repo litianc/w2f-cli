@@ -139,6 +139,7 @@ class Feishu:
         if environment == 'v050-ci' and not allowed_loopback:
             raise ValueError('Tenant CI requires an isolated loopback fixture')
         tenant_mode = environment in {'v050-selfhost', 'v050-ci'}
+        self.tenant_mode = tenant_mode
         self.credentials_file = None if tenant_mode or credentials_file is None else Path(credentials_file)
         self.base_url, self.clock = base_url, clock
         self.mock = base_url.startswith('http:')
@@ -227,6 +228,13 @@ class Feishu:
                 response=exc
             with response:
                 status, headers=response.code,response.headers
+                if self.tenant_mode and status == 429:
+                    # Even a non-JSON rejection carries a valid Retry-After.
+                    try:
+                        data = json.loads(response.read(65536))
+                    except (ValueError, RecursionError, OSError, http.client.HTTPException):
+                        data = {}
+                    return status, data if isinstance(data, dict) else {}, headers
                 raw=response.read(1024*1024+1)
             if len(raw)>1024*1024:
                 raise ValueError()

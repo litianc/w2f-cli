@@ -13,11 +13,14 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field
 import psycopg
 
-from cloud import tenant_pairing as pairing, tenant_relay
+from cloud import tenant_pairing as pairing, tenant_relay, tenant_schedule
 from w2f_protocol.relay import MAX_PARTS, PART_BYTES
 from cloud.store import StoreError
 from cloud.tenant_access import Tenant, TenantAccessStore
 from cloud.tenant_preflight import ProbeTransport
+
+
+SWEEP_SECONDS = 60
 
 
 class Body(BaseModel):
@@ -72,9 +75,12 @@ class DeviceStatus(Body):
     account_ref: Reference
 
 
-class Fragment(DeviceStatus):
+class RelayBinding(DeviceStatus):
     binding_id: Identifier
     source_ref: Reference
+
+
+class Fragment(RelayBinding):
     event: Reference
     alias: Reference | None
     parent: Reference | None
@@ -115,6 +121,7 @@ def device_token(request: Request):
 
 def create_tenant_app(settings):
     store = TenantAccessStore(settings)
+    admission = tenant_schedule.Admission()
     # Validate CI/production destination before accepting any credentials.
     ProbeTransport(settings.environment, None, settings.feishu_base_url)
 
@@ -130,7 +137,7 @@ def create_tenant_app(settings):
                     # Never log connection details. Retry on the next interval.
                     pass
                 try:
-                    await asyncio.wait_for(stop.wait(), timeout=60)
+                    await asyncio.wait_for(stop.wait(), timeout=SWEEP_SECONDS)
                 except TimeoutError:
                     continue
 
@@ -289,13 +296,21 @@ def create_tenant_app(settings):
     def device_status(body: DeviceStatus, token=Depends(device_token)):
         return pairing.sync(store, token, body.account_ref)
 
+    @api.post("/device/relay/snapshot")
+    async def snapshot(body: DeviceStatus, token=Depends(device_token)):
+        return await admission.read(pairing.relay_snapshot, store, token, body.account_ref)
+
+    @api.post("/device/relay/check")
+    async def check_target(body: RelayBinding, token=Depends(device_token)):
+        return await tenant_relay.process(store, admission, token, body.model_dump(mode="json"))
+
     @api.post("/device/relay/status")
-    def relay_status(body: Fragment, token=Depends(device_token)):
-        return tenant_relay.process(store, token, body.model_dump(mode="json"))
+    async def relay_status(body: Fragment, token=Depends(device_token)):
+        return await tenant_relay.process(store, admission, token, body.model_dump(mode="json"))
 
     @api.post("/device/relay")
-    def relay_submit(body: Submit, token=Depends(device_token)):
-        return tenant_relay.process(store, token, body.model_dump(mode="json"))
+    async def relay_submit(body: Submit, token=Depends(device_token)):
+        return await tenant_relay.process(store, admission, token, body.model_dump(mode="json"))
 
     @api.put("/device/sources")
     def select(body: Selection, token=Depends(device_token)):

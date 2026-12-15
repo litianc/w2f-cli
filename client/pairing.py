@@ -216,7 +216,8 @@ def synchronize(root, args, *, identities=None):
             body = request(root, state, "device/sources", account_ref=actual, sources=selected)
             return accept(path, state, body)
         try:
-            body = request(root, state, "device/status", account_ref=actual)
+            endpoint = "device/relay/snapshot" if args.command == "relay" else "device/status"
+            body = request(root, state, endpoint, account_ref=actual)
         except CollectionError as error:
             if error.code != "device_unauthorized" or "device_id" in state or args.command != "pair":
                 raise

@@ -123,26 +123,31 @@ def transport_for(settings, row):
     return transport, transport.token(app, owner)
 
 
-def verify_target(settings, row, chat):
+def checked_transport(settings, row, chat):
     def read(path, field="data"):
         status, body, _ = transport._request(path, None, token, send=False)
         if (status != 200 or type(body.get("code")) is not int or body["code"] != 0
                 or not isinstance(body.get(field), dict)):
-            raise DeliveryError("target_unconfirmed")
+            raise DeliveryError("target_unconfirmed", "retry" if status >= 500 else "failed")
         return body[field]
 
+    transport, token = transport_for(settings, row)
+    bot = read("/open-apis/bot/v3/info", "bot")
+    if (type(bot.get("activate_status")) is not int or bot["activate_status"] != 2
+            or not re.fullmatch(r"ou_[A-Za-z0-9_-]{1,128}", bot.get("open_id", ""))):
+        return None
+    path = "/open-apis/im/v1/chats/" + chat
+    info = read(path)
+    # Some chat detail responses identify the target solely via the request path.
+    valid = (info.get("chat_id", chat) == chat and info.get("chat_status") == "normal"
+            and info.get("external") is False and info.get("chat_mode") == "group"
+            and read(path + "/members/is_in_chat").get("is_in_chat") is True)
+    return (transport, token) if valid else None
+
+
+def verify_target(settings, row, chat):
     try:
-        transport, token = transport_for(settings, row)
-        bot = read("/open-apis/bot/v3/info", "bot")
-        if (type(bot.get("activate_status")) is not int or bot["activate_status"] != 2
-                or not re.fullmatch(r"ou_[A-Za-z0-9_-]{1,128}", bot.get("open_id", ""))):
-            return False
-        path = "/open-apis/im/v1/chats/" + chat
-        info = read(path)
-        # Some chat detail responses identify the target solely via the request path.
-        return (info.get("chat_id", chat) == chat and info.get("chat_status") == "normal"
-                and info.get("external") is False and info.get("chat_mode") == "group"
-                and read(path + "/members/is_in_chat").get("is_in_chat") is True)
+        return bool(checked_transport(settings, row, chat))
     except (DeliveryError, ValueError, TypeError, RecursionError):
         return False
 
@@ -224,3 +229,25 @@ def sync(store, token, account, selection=None):
                     return result
     # Commit expiry or account-switch revocation even on the rejection path.
     raise StoreError("device_unauthorized", 401)
+
+
+def relay_snapshot(store, token, account):
+    # Read-only view of local authorization. No tenant write lock or network
+    # probe here. The relay separately checks each target before read and send.
+    with store.connection() as db:
+        rows = db.execute("""SELECT d.id AS device_id, d.pairing_id, d.expires_at, d.account_ref,
+            b.id AS binding_id, b.source_ref, b.expires_at AS deadline
+            FROM access_devices d LEFT JOIN access_bindings b
+            ON b.tenant_id=d.tenant_id AND b.device_id=d.id AND b.enabled
+            AND b.expires_at>clock_timestamp() AND b.source_ref=ANY(d.sources)
+            WHERE d.token_hash=%s AND d.enabled AND d.expires_at>clock_timestamp() ORDER BY b.id""",
+            (digest(token),)).fetchall()
+    if not rows:
+        raise StoreError("device_unauthorized", 401)
+    device = rows[0]
+    if device["account_ref"] != account:
+        return sync(store, token, account)  # Commit account-switch revocation.
+    bindings = [dict(binding_id=r["binding_id"], stream_id=r["binding_id"], source_ref=r["source_ref"],
+                     expires_at=r["deadline"]) for r in rows if r["binding_id"]]
+    return dict(device_id=device["device_id"], pairing_id=device["pairing_id"],
+                expires_at=device["expires_at"], bindings=bindings)

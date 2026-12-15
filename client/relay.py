@@ -1,9 +1,13 @@
 """v0.5 bounded text relay. No raw source rows, targets or legacy collector database."""
+from collections import Counter, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
+from copy import copy
 from datetime import datetime
 import json
 import os
 import sqlite3
+import threading
 import time
 
 from cryptography.exceptions import InvalidTag
@@ -17,6 +21,8 @@ from w2f_protocol.text import split_text
 
 CAPACITY = 8 * 1024 * 1024
 MAX_PENDING = 4096
+WORKERS = 4
+QUANTUM = 32
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS streams(
@@ -25,6 +31,9 @@ CREATE TABLE IF NOT EXISTS pending(
     seq INTEGER PRIMARY KEY, binding TEXT NOT NULL, identity TEXT NOT NULL, expires INTEGER NOT NULL,
     ciphertext BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS pending_binding ON pending(binding,seq);
+CREATE TABLE IF NOT EXISTS pauses(binding TEXT PRIMARY KEY, resume REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS rotation(id INTEGER PRIMARY KEY, offset INTEGER NOT NULL);
+INSERT OR IGNORE INTO rotation VALUES (1,0);
 """
 
 
@@ -65,18 +74,31 @@ def fragments(state, binding, row, expires):
         yield item, chunk
 
 
-def collect(db, root, args, binding, stats):
+def collect(db, root, args, binding, stats, sync=authorize):
     scope = binding["binding_id"]
     stream = db.execute("SELECT * FROM streams WHERE binding=?", (scope,)).fetchone()
-    state, groups = authorize(root, args, binding)
+    state, _ = sync(root, args, binding)
+    check = pairing.request(root, state, "device/relay/check", account_ref=state["account_ref"],
+                            binding_id=scope, source_ref=binding["source_ref"])
+    if check.get("state") != "ready":
+        if check.get("state") == "retry":
+            pause(db, scope, check)
+            stats["retry"] += 1
+            return
+        raise CollectionError("authorization_changed", "目标未获确认，暂停当前绑定")
+    # Recheck after a potentially slow probe and before crossing the reader boundary.
+    state, groups = sync(root, args, binding)
     anchor = None
     if stream and stream["high"] is not None:
         anchor = dict(time=stream["anchor_time"], local_id=stream["anchor_id"])
-    page = Collector._page(dict(reader=state["reader"], page_size="16" if stream else "1"),
+    # Reserve room for one worst-case page per live binding. A blocked
+    # stream cannot fill the device with 16 maximum-size messages by itself.
+    limit = max(1, min(16, MAX_PENDING // MAX_PARTS // len(state["bindings"])))
+    page = Collector._page(dict(reader=state["reader"], page_size=str(limit) if stream else "1"),
                            groups[binding["source_ref"]], stream["cursor"] if stream else 0,
                            stream["high"] if stream else None, anchor)
     high = page["through_local_id"]
-    state, _ = authorize(root, args, binding)
+    state, _ = sync(root, args, binding)
     if not stream:
         # First authorized read establishes the high-water mark, including on rebind.
         with db:
@@ -86,6 +108,7 @@ def collect(db, root, args, binding, stats):
     expires = min(int(time.time()) + LIFETIME, int(datetime.fromisoformat(binding["expires_at"]).timestamp()))
     cipher = AESGCM(bytes.fromhex(pairing.reference(state, "relay", scope)))
     with db:
+        db.execute("BEGIN IMMEDIATE")
         size, count = db.execute("SELECT coalesce(sum(length(ciphertext)),0),count(*) FROM pending").fetchone()
         for row in page["messages"]:
             for item, text in fragments(state, binding, row, expires):
@@ -108,7 +131,9 @@ def validate(item, response, *, lookup):
         outcome = response["state"]
         message = response["message_id"]
         retryable = response["retryable"]
-        if (set(response) != set(item) | {"state", "message_id", "retryable"}
+        extra = {"retry_after"} if "retry_after" in response else set()
+        if (set(response) != set(item) | {"state", "message_id", "retryable"} | extra
+                or (extra and (outcome != "retry" or retryable or not valid_delay(response)))
                 or any(type(response[k]) is not type(v) or response[k] != v for k, v in item.items())
                 or type(retryable) is not bool
                 or outcome not in {"absent", "received", "delivered", "unknown", "failed", "expired", "retry"}
@@ -123,35 +148,125 @@ def validate(item, response, *, lookup):
         raise CollectionError("relay_unconfirmed", "中继回执不匹配，保留待投并先查状态") from None
 
 
-def drain(db, root, args, binding, stats):
+def valid_delay(result):
+    seconds = result.get("retry_after")
+    return type(seconds) is int and 1 <= seconds <= LIFETIME
+
+
+def pause(db, scope, result):
+    if not valid_delay(result):
+        raise CollectionError("relay_unconfirmed", "中继回执不匹配")
+    with db:
+        db.execute("INSERT OR REPLACE INTO pauses VALUES(?,?)", (scope, time.time()+result["retry_after"]))
+
+
+def send_head(db, root, args, binding, stats, sync, row):
     scope = binding["binding_id"]
-    while row := db.execute("SELECT * FROM pending WHERE binding=? ORDER BY seq LIMIT 1", (scope,)).fetchone():
-        state, _ = authorize(root, args, binding)
-        item = json.loads(row["identity"])
-        if (item["binding_id"] != scope or item["source_ref"] != binding["source_ref"]
-                or item["account_ref"] != state["account_ref"] or item["expires"] != row["expires"]):
-            raise ValueError()
-        result = pairing.request(root, state, "device/relay/status", **item)
-        outcome, retryable = validate(item, result, lookup=True)
-        if retryable:
-            state, _ = authorize(root, args, binding)
-            if item["expires"] <= time.time():
-                return False
-            cipher = AESGCM(bytes.fromhex(pairing.reference(state, "relay", scope)))
-            blob = row["ciphertext"]
-            try:
-                text = cipher.decrypt(blob[:12], blob[12:], encode(item)).decode()
-            except InvalidTag:
-                raise ValueError() from None
-            result = pairing.request(root, state, "device/relay", **item, text=text)
-            del text
-            outcome, _ = validate(item, result, lookup=False)
-        stats[outcome] += 1
-        if outcome not in {"delivered", "expired"}:
+    state, _ = sync(root, args, binding)
+    item = json.loads(row["identity"])
+    if (item["binding_id"] != scope or item["source_ref"] != binding["source_ref"]
+            or item["account_ref"] != state["account_ref"] or item["expires"] != row["expires"]):
+        raise ValueError()
+    result = pairing.request(root, state, "device/relay/status", **item)
+    outcome, retryable = validate(item, result, lookup=True)
+    if retryable:
+        state, _ = sync(root, args, binding)
+        if item["expires"] <= time.time():
             return False
-        with db:
-            db.execute("DELETE FROM pending WHERE seq=?", (row["seq"],))
+        cipher = AESGCM(bytes.fromhex(pairing.reference(state, "relay", scope)))
+        blob = row["ciphertext"]
+        try:
+            text = cipher.decrypt(blob[:12], blob[12:], encode(item)).decode()
+        except InvalidTag:
+            raise ValueError() from None
+        result = pairing.request(root, state, "device/relay", **item, text=text)
+        del text
+        outcome, _ = validate(item, result, lookup=False)
+    stats[outcome] += 1
+    if outcome == "retry" and "retry_after" in result:
+        pause(db, scope, result)
+    if outcome not in {"delivered", "expired"}:
+        return False
+    with db:
+        db.execute("DELETE FROM pending WHERE seq=? AND identity=?", (row["seq"], row["identity"]))
     return True
+
+
+def sweep(db):
+    now = time.time()
+    with db:
+        db.execute("DELETE FROM pauses WHERE resume<=?", (now,))
+        return db.execute("DELETE FROM pending WHERE expires<=?", (now,)).rowcount
+
+
+def connect(path):
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row
+    db.executescript("PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON;")
+    return db
+
+
+def rotate(db, path, root, args, bindings, stats):
+    if not bindings:
+        return
+    # Synchronization owns the single pairing file. Reader pages and remote
+    # delivery run independently, with one outstanding task per binding.
+    identity = threading.Lock()
+
+    def sync(*params):
+        with identity:
+            return authorize(*params)
+
+    def step(binding, collected):
+        counts = Counter()
+        scope = binding["binding_id"]
+        with closing(connect(path)) as worker:
+            if worker.execute("SELECT 1 FROM pauses WHERE binding=? AND resume>?", (scope, time.time())).fetchone():
+                counts["retry"] += 1
+                return counts, False, collected
+            row = worker.execute("SELECT * FROM pending WHERE binding=? ORDER BY seq LIMIT 1", (scope,)).fetchone()
+            if row:
+                more = send_head(worker, root, args, binding, counts, sync, row)
+                return counts, more, collected
+            if not collected:
+                collect(worker, root, args, binding, counts, sync)
+                return counts, not counts["retry"], True
+            return counts, False, True
+
+    with db:
+        start = db.execute("SELECT offset FROM rotation").fetchone()[0] % len(bindings)
+        db.execute("UPDATE rotation SET offset=?", (start+1,))
+    ready = deque((b, False, 0) for b in bindings[start:]+bindings[:start])
+    active = {}
+    errors = []
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        while ready or active:
+            while ready and len(active) < WORKERS:
+                binding, collected, sent = ready.popleft()
+                active[pool.submit(step, binding, collected)] = binding, sent
+            done, _ = wait(active, timeout=1, return_when=FIRST_COMPLETED)
+            stats["expired"] += sweep(db)
+            for future in done:
+                binding, sent = active.pop(future)
+                try:
+                    counts, more, collected = future.result()
+                except (ValueError, KeyError, TypeError):
+                    errors.append(CollectionError("relay_unconfirmed", "待投校验失败，暂停当前绑定"))
+                    continue
+                except CollectionError as error:
+                    if error.code in {"account_changed", "device_unauthorized"}:
+                        raise
+                    errors.append(error)
+                    continue
+                for key, value in counts.items():
+                    stats[key] += value
+                sent += counts["delivered"] + counts["expired"]
+                if more and sent < QUANTUM:
+                    ready.append((binding, collected, sent))
+    if errors:
+        stats["paused"] = len(errors)
+        if not getattr(args, "interval", None):
+            raise errors[0]
 
 
 def tick(root, args):
@@ -162,17 +277,12 @@ def tick(root, args):
     if path.stat().st_mode & 0o077:
         raise ValueError()
     stats = dict.fromkeys("initialized delivered retry expired failed unknown received absent".split(), 0)
-    with closing(sqlite3.connect(path)) as db:
-        db.row_factory = sqlite3.Row
-        db.executescript("PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON;" + SCHEMA)
-        with db:
-            stats["expired"] = db.execute("DELETE FROM pending WHERE expires<=?", (time.time(),)).rowcount
+    with closing(connect(path)) as db:
+        db.executescript(SCHEMA)
+        stats["expired"] = sweep(db)
         if not args.cleanup_only:
             state, _ = authorize(root, args)
-            for binding in state["bindings"]:
-                if drain(db, root, args, binding, stats):
-                    collect(db, root, args, binding, stats)
-                    drain(db, root, args, binding, stats)
+            rotate(db, path, root, args, state["bindings"], stats)
         return dict(stats, pending=db.execute("SELECT count(*) FROM pending").fetchone()[0])
 
 
@@ -192,4 +302,12 @@ def run(args):
             remaining -= 1
             if not remaining:
                 return 0
-        time.sleep(args.interval)
+        # Sleep independently of network polling. Use the normal private directory
+        # lock for offline sweeps even during long pauses or service outages.
+        deadline = time.monotonic() + args.interval
+        cleanup = copy(args)
+        cleanup.cleanup_only = True
+        while (left := deadline - time.monotonic()) > 0:
+            time.sleep(min(left, 1))
+            if time.monotonic() < deadline:
+                pairing.run(cleanup)

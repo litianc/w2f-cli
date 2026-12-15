@@ -27,7 +27,7 @@ if sys.argv[1:] == ['pairing-context']:
 else:
     assert sys.argv[1] == 'sync-page'
     group = arg('--talker')
-    assert group == source['groups'][0]
+    assert group in source['groups'][:source.get('allowed', 1)]
     rows = source['rows']
     high = int(arg('--through-local-id', len(rows)))
     after = int(arg('--page-after-local-id', arg('--after-local-id')))
@@ -97,7 +97,7 @@ class Faults:
         await self.app(scope, observe, intercept)
 
 
-class Relay(HTTPSFixture):
+class RelayFixture(HTTPSFixture):
     def setUp(self):
         self.faults = Faults(self.wire.app)
         self.wire.app = self.faults
@@ -167,6 +167,30 @@ class Relay(HTTPSFixture):
     def messages(self, app):
         return [r for r in self.mock.sent_messages if r["app_id"] == app]
 
+    def scan(self, markers, devices):
+        from client.pairing import load
+        forbidden = [*markers, self.mark, PASSWORD, ADMIN[1], "mock-token-"]
+        exclude = set()
+        for root, owner, app, _, _ in devices:
+            state = load(root/"state/pairing.json")
+            forbidden.extend([owner.split()[1], self.mock.apps[app], state["token"], state["local_key"]])
+            exclude.add(root/"input")
+        pg_dump = shutil.which("pg_dump")
+        if not pg_dump:
+            import pgserver
+            pg_dump = Path(pgserver.__file__).parent/"pginstall/bin/pg_dump"
+        self.logs.append(subprocess.check_output([pg_dump, "-h", self.root, "-p",
+            str(self.store.settings.database_port), "-U", "w2f", "w2f"], timeout=20))
+        def check(data):
+            self.assertFalse(any(value.encode() in data for value in forbidden))
+        for output in self.logs:
+            check(output)
+        for file in self.root.rglob("*"):
+            if file.is_file() and file not in exclude:
+                check(file.read_bytes())
+
+
+class Relay(RelayFixture):
     def test_two_apps_incremental_split_reply_and_privacy(self):
         with self.assertLogs(level="INFO") as captured:
             one, two = self.setup_device(), self.setup_device()
@@ -194,28 +218,6 @@ class Relay(HTTPSFixture):
             self.assertFalse(self.mark in str(self.faults.requests))
         self.logs.extend(line.encode() for line in captured.output)
         self.scan(markers, [one, two])
-
-    def scan(self, markers, devices):
-        from client.pairing import load
-        forbidden = [*markers, self.mark, PASSWORD, ADMIN[1], "mock-token-"]
-        exclude = set()
-        for root, owner, app, _, _ in devices:
-            state = load(root/"state/pairing.json")
-            forbidden.extend([owner.split()[1], self.mock.apps[app], state["token"], state["local_key"]])
-            exclude.add(root/"input")
-        pg_dump = shutil.which("pg_dump")
-        if not pg_dump:
-            import pgserver
-            pg_dump = Path(pgserver.__file__).parent/"pginstall/bin/pg_dump"
-        self.logs.append(subprocess.check_output([pg_dump, "-h", self.root, "-p",
-            str(self.store.settings.database_port), "-U", "w2f", "w2f"], timeout=20))
-        def check(data):
-            self.assertFalse(any(value.encode() in data for value in forbidden))
-        for output in self.logs:
-            check(output)
-        for file in self.root.rglob("*"):
-            if file.is_file() and file not in exclude:
-                check(file.read_bytes())
 
     def test_killed_client_lost_response_status_first_and_replay(self):
         root, _, app, spec, binding = self.setup_device()
