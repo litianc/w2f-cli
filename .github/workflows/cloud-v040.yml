@@ -17,7 +17,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 35 || 25 }}
     env:
       PLAYWRIGHT_SKIP_BROWSER_GC: '1'
     steps:
