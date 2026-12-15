@@ -56,7 +56,7 @@ def authorization(db, token, item, *, sending=False):
         FROM access_devices d JOIN access_bindings b ON b.tenant_id=d.tenant_id AND b.device_id=d.id
         JOIN access_apps a ON a.tenant_id=b.tenant_id AND a.id=b.application_id
         WHERE d.tenant_id=%s AND d.token_hash=%s AND d.account_ref=%s AND d.enabled AND a.enabled
-        AND d.expires_at>clock_timestamp() AND b.enabled AND b.expires_at>clock_timestamp()
+        AND d.expires_at>clock_timestamp() AND b.enabled AND NOT b.paused AND b.expires_at>clock_timestamp()
         AND b.id=%s AND b.source_ref=%s AND b.source_ref=ANY(d.sources)"""
         + (" FOR SHARE OF d,a,b NOWAIT" if sending else ""),
         (owner["id"], hashed, item["account_ref"], item["binding_id"], item["source_ref"])).fetchone()

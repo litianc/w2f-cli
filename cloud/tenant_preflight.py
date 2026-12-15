@@ -6,7 +6,15 @@ import json
 import re
 import uuid
 
-from cloud.feishu import DeliveryError, Feishu, PERMISSION_CODES
+from cloud.feishu import DeliveryError, Feishu, PERMISSION_CODES, extract_missing_scopes
+
+
+# Never echo arbitrary tokens from an upstream error, even if they look like scopes.
+SAFE_SCOPES = frozenset({
+    "im:chat", "im:chat:create", "im:chat:update", "im:chat:members:write_only",
+    "im:chat.members:write_only", "im:resource", "im:message", "im:message:send_as_bot",
+    "contact:user.id:readonly",
+})
 
 
 def retry_after(value, now):
@@ -40,6 +48,14 @@ class ProbeTransport(Feishu):
             raise Throttled("application", 5)
         return status, body, headers
 
+    def token(self, app_id, user_id):
+        try:
+            return super().token(app_id, user_id)
+        finally:
+            # v0.5 transports are request-local. Retain neither the secret key nor token.
+            self.cache.clear()
+            self.credentials_provider = None
+
     def _request(self, path, *args, **kwargs):
         # Preserve explicit permission errors even for legacy methods which
         # normally collapse them to an ambiguous send or authentication error.
@@ -51,7 +67,7 @@ class ProbeTransport(Feishu):
                 level = "chat" if code == 230020 else "application"
             raise Throttled(level, retry_after(headers.get("Retry-After", "").strip(), self.clock()))
         if type(body.get("code")) is int and body["code"] in PERMISSION_CODES:
-            raise DeliveryError("permission_denied", "failed")
+            raise DeliveryError("permission_denied", "failed", missing_scopes=extract_missing_scopes(body))
         if path.endswith("/internal") and body.get("code") == 0:
             token = body.get("tenant_access_token")
             if not isinstance(token, str) or not re.fullmatch(r"[!-~]{1,4096}", token):
@@ -73,6 +89,9 @@ def attempt(checks, name, operation):
     except DeliveryError as error:
         if error.code == "permission_denied":
             checks[name] = "permission_denied"
+            scopes = sorted(SAFE_SCOPES.intersection(error.missing_scopes))
+            if scopes:
+                checks.setdefault("missing_scopes", {})[name] = scopes
         else:
             checks[name] = {"failed": "rejected", "unknown": "unconfirmed"}.get(error.outcome, "unavailable")
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OSError):
@@ -100,7 +119,7 @@ def preflight(settings, owner, app_id, secret, email, confirm_side_effects):
     def lookup():
         result = transport.directory_search(token, email=email)
         if result["permission_denied"]:
-            raise DeliveryError("permission_denied", "failed")
+            raise DeliveryError("permission_denied", "failed", missing_scopes=result["missing_scopes"])
         if len(result["candidates"]) == 1:
             return result["candidates"][0]["open_id"]
 

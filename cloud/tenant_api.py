@@ -1,18 +1,20 @@
 """Explicit allowlist for the isolated self-hosted environment."""
 import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 import re
 import secrets
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field
 import psycopg
 
+from cloud import tenant_browser as browser, tenant_console
 from cloud import tenant_pairing as pairing, tenant_relay, tenant_schedule, tenant_media
 from w2f_protocol.relay_media import PATH as MEDIA_PATH
 from w2f_protocol.relay import API_PREFIX, HEADER, MAX_PARTS, PART_BYTES, PROTOCOL
@@ -36,6 +38,10 @@ class Quota(Body):
     app_limit: int = Field(ge=1, le=10)
 
 
+class Limit(Body):
+    limited: bool
+
+
 class Login(Body):
     login: str = Field(pattern=r"^[a-z0-9_.-]{3,64}$")
     password: str = Field(min_length=1, max_length=256, repr=False)
@@ -44,6 +50,11 @@ class Login(Body):
 class Redeem(Login):
     password: str = Field(min_length=12, max_length=256, repr=False)
     code: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$", repr=False)
+
+
+class Erase(Body):
+    confirm: Literal["清除本租户"]
+    password: str = Field(min_length=1, max_length=256, repr=False)
 
 
 class Credential(Body):
@@ -126,13 +137,28 @@ class Selection(DeviceStatus):
     sources: list[Reference] = Field(max_length=10)
 
 
-class Binding(Body):
+class SelectionTarget(Body):
     device_id: Identifier
     application_id: Identifier
     revision: int = Field(ge=1)
     source_ref: Reference
-    chat_id: str = Field(pattern=r"^oc_[a-zA-Z0-9_]{1,128}$")
     confirmed: bool
+
+
+class Binding(SelectionTarget):
+    chat_id: str = Field(pattern=r"^oc_[a-zA-Z0-9_]{1,128}$")
+
+
+class NewGroup(SelectionTarget):
+    email: str = Field(pattern=r"^[^\s@]+@[^\s@]+$", max_length=254, repr=False)
+
+
+class Renew(Body):
+    confirmed: bool
+
+
+class Pause(Body):
+    paused: bool
 
 
 def device_token(request: Request):
@@ -145,6 +171,7 @@ def device_token(request: Request):
 def create_tenant_app(settings):
     store = TenantAccessStore(settings)
     admission = tenant_schedule.Admission()
+    attempts = browser.Attempts()
     # Validate CI/production destination before accepting any credentials.
     ProbeTransport(settings.environment, None, settings.feishu_base_url)
 
@@ -178,6 +205,8 @@ def create_tenant_app(settings):
     @app.middleware("http")
     async def protect(request, call_next):
         try:
+            if request.url.path.startswith(API_PREFIX + "/"):
+                browser.protect(request)
             if request.scope["query_string"]:
                 raise StoreError("invalid_request", 422)
             if request.url.path == MEDIA_PATH and request.method == "POST":
@@ -191,13 +220,18 @@ def create_tenant_app(settings):
                     raise StoreError("invalid_size", 413)
             result = await call_next(request)
         except StoreError as exc:
+            if browser.COOKIE in request.cookies and exc.code == "source_not_allowed":
+                exc = StoreError("not_found", 404)
             result = JSONResponse({"error": exc.code}, status_code=exc.status)
         except psycopg.Error:
             result = JSONResponse({"error": "storage_unavailable"}, status_code=503)
         except Exception:
             # Suppress untrusted parser/transport errors before the ASGI logger.
             result = JSONResponse({"error": "unavailable"}, status_code=503)
+        if result.status_code == 401 and browser.COOKIE in request.cookies and "authorization" not in request.headers:
+            browser.forget(result)
         result.headers[HEADER] = PROTOCOL
+        result.headers["Content-Security-Policy"] = browser.CSP
         result.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                                "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY"})
         return result
@@ -205,6 +239,21 @@ def create_tenant_app(settings):
     @app.exception_handler(RequestValidationError)
     async def invalid(request, exc):
         return JSONResponse({"error": "invalid_request"}, status_code=422)
+
+    assets = Path(__file__).with_name("console")
+
+    @app.get("/console")
+    @app.get("/console/admin")
+    def console_page():
+        return FileResponse(assets / "index.html")
+
+    @app.get("/console/console.js")
+    def script():
+        return FileResponse(assets / "console.js", media_type="text/javascript")
+
+    @app.get("/console/console.css")
+    def styles():
+        return FileResponse(assets / "console.css", media_type="text/css")
 
     @app.get("/health/live")
     def live():
@@ -247,22 +296,34 @@ def create_tenant_app(settings):
     def quota(item: UUID, body: Quota):
         return store.set_quota(item, body.app_limit)
 
+    @management.put("/limits/{item}")
+    def limit(item: UUID, body: Limit):
+        return store.set_limit(item, body.limited)
+
     @management.get("/health")
     def health():
         return store.health()
 
     api.include_router(management)
 
+    @api.get("/browser")
+    def boot(request: Request, response: Response):
+        return browser.boot(store, request, response)
+
     @api.post("/redeem")
-    def redeem(body: Redeem):
-        return store.redeem(body.code, body.login, body.password)
+    def redeem(body: Redeem, request: Request, response: Response):
+        attempts.check(request, body.login)
+        return browser.session(request, response, store.redeem(body.code, body.login, body.password))
 
     @api.post("/login")
-    def login(body: Login):
-        return store.login(body.login, body.password)
+    def login(body: Login, request: Request, response: Response):
+        attempts.check(request, body.login)
+        return browser.session(request, response, store.login(body.login, body.password))
 
     def current(request: Request):
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if browser.COOKIE in request.cookies:
+            scheme, token = "Bearer", request.cookies[browser.COOKIE]
         if scheme != "Bearer" or len(token) != 43:
             raise StoreError("unauthorized", 401)
         with store.authenticated(token) as tenant:
@@ -272,16 +333,33 @@ def create_tenant_app(settings):
     Current = Annotated[Tenant, Depends(current, scope="function")]
 
     @api.get("/session")
-    def session(tenant: Current):
-        return {"tenant_id": tenant.id, "app_limit": tenant.app_limit}
+    def session(tenant: Current, request: Request):
+        data = {"tenant_id": tenant.id, "app_limit": tenant.app_limit}
+        if token := request.cookies.get(browser.COOKIE):
+            data["csrf"] = browser.csrf(token)
+        return data
 
     @api.delete("/session")
-    def logout(tenant: Current):
+    def logout(tenant: Current, response: Response):
+        browser.forget(response)
         return tenant.logout()
 
     @api.delete("/sessions")
-    def logout_all(tenant: Current):
+    def logout_all(tenant: Current, response: Response):
+        browser.forget(response)
         return tenant.logout(all_sessions=True)
+
+    @api.post("/account/erase")
+    def erase(body: Erase, tenant: Current, request: Request, response: Response):
+        attempts.check(request, str(tenant.id))
+        result = tenant_console.erase(tenant, body.password)
+        browser.forget(response)
+        return result
+
+    @api.get("/delivery")
+    def delivery(tenant: Current):
+        return tenant_console.delivery(tenant)
+
 
     @api.get("/diagnostics")
     def diagnostics(tenant: Current):
@@ -290,6 +368,10 @@ def create_tenant_app(settings):
     @api.post("/apps")
     def register(body: Register, tenant: Current):
         return tenant.register(body.app_id, body.app_secret)
+
+    @api.delete("/apps/{item}")
+    def remove_app(item: UUID, tenant: Current):
+        return tenant_console.remove_app(tenant, item)
 
     @api.post("/apps/{item}/credentials")
     def rotate(item: UUID, body: Rotate, tenant: Current):
@@ -368,6 +450,22 @@ def create_tenant_app(settings):
     @api.delete("/devices/{item}")
     def disable(item: UUID, tenant: Current):
         return pairing.disable(tenant.db, tenant.id, item)
+
+    @api.post("/bindings/create")
+    def create_group(body: NewGroup, tenant: Current):
+        if not body.confirmed:
+            raise StoreError("confirmation_required", 422)
+        return tenant_console.create_target(tenant, body)
+
+    @api.post("/bindings/{item}/state")
+    def pause(item: UUID, body: Pause, tenant: Current):
+        return tenant_console.set_state(tenant, item, paused=body.paused)
+
+    @api.post("/bindings/{item}/renew")
+    def renew(item: UUID, body: Renew, tenant: Current):
+        if not body.confirmed:
+            raise StoreError("confirmation_required", 422)
+        return tenant_console.set_state(tenant, item, renew=True)
 
     @api.post("/bindings")
     def bind(body: Binding, tenant: Current):

@@ -84,8 +84,8 @@ def redeem(store, token, item, code, account):
                 (item,)).fetchone():
                 raise StoreError("invalid_pairing")
             device = db.execute("""INSERT INTO access_devices
-                (id,tenant_id,pairing_id,token_hash,account_ref,enabled,expires_at)
-                VALUES(%s,%s,%s,%s,%s,true,clock_timestamp()+interval '30 days')
+                (id,tenant_id,pairing_id,token_hash,account_ref,enabled,expires_at,last_seen_at)
+                VALUES(%s,%s,%s,%s,%s,true,clock_timestamp()+interval '30 days',clock_timestamp())
                 ON CONFLICT DO NOTHING RETURNING id AS device_id,pairing_id,expires_at""",
                 (uuid.uuid4(), row["id"], item, digest(token), account)).fetchone()
             if not device:
@@ -204,7 +204,7 @@ def snapshot(db, settings, owner, device, selection):
             AND NOT (source_ref=ANY(%s))""", (owner, item, selection))
     active = db.execute("""SELECT a.*,b.id AS binding_id,b.chat_id FROM access_bindings b
         JOIN access_apps a ON a.id=b.application_id AND a.tenant_id=b.tenant_id
-        WHERE b.tenant_id=%s AND b.device_id=%s AND b.enabled""", (owner, item)).fetchall()
+        WHERE b.tenant_id=%s AND b.device_id=%s AND b.enabled AND NOT b.paused""", (owner, item)).fetchall()
     unavailable = set()
     for row in active:
         try:
@@ -224,7 +224,7 @@ def snapshot(db, settings, owner, device, selection):
                       (item, owner)).fetchone():
         return None
     bindings = db.execute("""SELECT id AS binding_id,id AS stream_id,source_ref,expires_at
-        FROM access_bindings WHERE tenant_id=%s AND device_id=%s AND enabled
+        FROM access_bindings WHERE tenant_id=%s AND device_id=%s AND enabled AND NOT paused
         AND expires_at>clock_timestamp() ORDER BY id""", (owner, item)).fetchall()
     return dict(device_id=item, pairing_id=device["pairing_id"], expires_at=device["expires_at"],
                 bindings=[row for row in bindings if row["binding_id"] not in unavailable])
@@ -247,6 +247,7 @@ def sync(store, token, account, selection=None):
             if device["account_ref"] != account:
                 disable(db, owner, device["id"])
             else:
+                heartbeat(db, device["id"])
                 result = snapshot(db, store.settings, owner, device, selection)
                 if result:
                     return result
@@ -254,17 +255,27 @@ def sync(store, token, account, selection=None):
     raise StoreError("device_unauthorized", 401)
 
 
+def heartbeat(db, device):
+    # Avoid waiting for a slow send holding a shared lock on the device.
+    db.execute("""UPDATE access_devices SET last_seen_at=clock_timestamp() WHERE id IN
+        (SELECT id FROM access_devices WHERE id=%s AND enabled
+         AND (last_seen_at IS NULL OR last_seen_at<clock_timestamp()-interval '30 seconds')
+         FOR UPDATE SKIP LOCKED)""", (device,))
+
+
 def relay_snapshot(store, token, account):
-    # Read-only view of local authorization. No tenant write lock or network
+    # Local authorization and a bounded heartbeat. No tenant write lock or network
     # probe here. The relay separately checks each target before read and send.
     with store.connection() as db:
         rows = db.execute("""SELECT d.id AS device_id, d.pairing_id, d.expires_at, d.account_ref,
             b.id AS binding_id, b.source_ref, b.expires_at AS deadline
             FROM access_devices d LEFT JOIN access_bindings b
-            ON b.tenant_id=d.tenant_id AND b.device_id=d.id AND b.enabled
+            ON b.tenant_id=d.tenant_id AND b.device_id=d.id AND b.enabled AND NOT b.paused
             AND b.expires_at>clock_timestamp() AND b.source_ref=ANY(d.sources)
             WHERE d.token_hash=%s AND d.enabled AND d.expires_at>clock_timestamp() ORDER BY b.id""",
             (digest(token),)).fetchall()
+        if rows and rows[0]["account_ref"] == account:
+            heartbeat(db, rows[0]["device_id"])
     if not rows:
         raise StoreError("device_unauthorized", 401)
     device = rows[0]
