@@ -108,7 +108,7 @@ def sources(tenant, item):
         WHERE tenant_id=%s AND id=%s AND enabled""", (tenant.id, item)).fetchone())["sources"]
 
 
-def verify_target(settings, row, chat):
+def transport_for(settings, row):
     app, secret = Keyring(settings).open(row)
     owner = str(row["tenant_id"])
 
@@ -120,6 +120,10 @@ def verify_target(settings, row, chat):
     transport = ProbeTransport(settings.environment, None, settings.feishu_base_url,
                                credentials_provider=credentials)
 
+    return transport, transport.token(app, owner)
+
+
+def verify_target(settings, row, chat):
     def read(path, field="data"):
         status, body, _ = transport._request(path, None, token, send=False)
         if (status != 200 or type(body.get("code")) is not int or body["code"] != 0
@@ -128,7 +132,7 @@ def verify_target(settings, row, chat):
         return body[field]
 
     try:
-        token = transport.token(app, owner)
+        transport, token = transport_for(settings, row)
         bot = read("/open-apis/bot/v3/info", "bot")
         if (type(bot.get("activate_status")) is not int or bot["activate_status"] != 2
                 or not re.fullmatch(r"ou_[A-Za-z0-9_-]{1,128}", bot.get("open_id", ""))):

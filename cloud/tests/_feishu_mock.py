@@ -34,6 +34,8 @@ class FeishuMockServer:
         self.receipts: dict[tuple[str, str], str] = {}
         self.created_seq = 0
         self.msg_seq = 0
+        self.accepted = threading.Event()
+        self.release = threading.Event()
         self.image_seq = 0
         self.file_seq = 0
 
@@ -617,6 +619,13 @@ class FeishuMockServer:
                                 uuid=body.get('uuid'),
                                 message_id=msg_id,
                             ))
+                    if chat_mode == "hold_receipt":
+                        outer.accepted.set()
+                        outer.release.wait(15)
+                        self.close_connection = True
+                        return
+                    if chat_mode == "bad_receipt":
+                        msg_id = "invalid"
                     self.reply(200, dict(code=0, data=dict(message_id=msg_id)))
                     return
 

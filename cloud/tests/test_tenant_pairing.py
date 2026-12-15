@@ -67,7 +67,7 @@ class Wire:
         await self.app(scope, observe, reply)
 
 
-class Pairing(unittest.TestCase):
+class HTTPSFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.root, port = start_cluster(cls)
@@ -146,6 +146,8 @@ class Pairing(unittest.TestCase):
         self.assertEqual(result["bindings"], [])
         return result["device_id"], auth, account
 
+
+class Pairing(HTTPSFixture):
     def test_invitation_over_https_has_one_winner(self):
         invitation = self.http.post("/admin/invitations", auth=ADMIN, headers={"X-W2F-Admin": "1"}, json={}).json()
         gate = threading.Barrier(10)
@@ -377,7 +379,10 @@ print(pathlib.Path(__file__).with_name("context").read_text())
             self.assertEqual(observed["stream_id"], result["id"])
             file = root / "state/pairing.json"
             self.assertEqual(file.stat().st_mode & 0o777, 0o600)
-            state = json.loads(file.read_text())
+            from client.pairing import load
+            state = load(file)
+            self.assertFalse(state["token"] in file.read_text())
+            self.assertFalse(state["local_key"] in file.read_text())
             self.assertEqual(state["bindings"], [observed])
             self.assertEqual(len(set(state["sources"])), 1)
             self.assertEqual(state["sources"], [ref])

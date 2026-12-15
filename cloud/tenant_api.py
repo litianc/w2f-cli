@@ -1,4 +1,6 @@
 """Explicit allowlist for the isolated self-hosted environment."""
+import asyncio
+from contextlib import asynccontextmanager
 import re
 import secrets
 from typing import Annotated, Literal
@@ -11,7 +13,8 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field
 import psycopg
 
-from cloud import tenant_pairing as pairing
+from cloud import tenant_pairing as pairing, tenant_relay
+from w2f_protocol.relay import MAX_PARTS, PART_BYTES
 from cloud.store import StoreError
 from cloud.tenant_access import Tenant, TenantAccessStore
 from cloud.tenant_preflight import ProbeTransport
@@ -69,6 +72,22 @@ class DeviceStatus(Body):
     account_ref: Reference
 
 
+class Fragment(DeviceStatus):
+    binding_id: Identifier
+    source_ref: Reference
+    event: Reference
+    alias: Reference | None
+    parent: Reference | None
+    part: int = Field(ge=0, lt=MAX_PARTS)
+    total: int = Field(ge=1, le=MAX_PARTS)
+    expires: int = Field(ge=0, le=2**40)
+    digest: Reference
+
+
+class Submit(Fragment):
+    text: str = Field(min_length=1, max_length=PART_BYTES, repr=False)
+
+
 class Pair(DeviceStatus):
     pairing_id: Identifier
     code: str = Field(pattern=r"^[0-9]{6}$", repr=False)
@@ -98,7 +117,31 @@ def create_tenant_app(settings):
     store = TenantAccessStore(settings)
     # Validate CI/production destination before accepting any credentials.
     ProbeTransport(settings.environment, None, settings.feishu_base_url)
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        stop = asyncio.Event()
+
+        async def sweep():
+            while not stop.is_set():
+                try:
+                    await asyncio.to_thread(tenant_relay.cleanup, store)
+                except psycopg.Error:
+                    # Never log connection details. Retry on the next interval.
+                    pass
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=60)
+                except TimeoutError:
+                    continue
+
+        task = asyncio.create_task(sweep())
+        try:
+            yield
+        finally:
+            stop.set()
+            await task
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False, lifespan=lifespan)
     api = APIRouter(prefix="/api/v05")
     basic = HTTPBasic(auto_error=False)
 
@@ -245,6 +288,14 @@ def create_tenant_app(settings):
     @api.post("/device/status")
     def device_status(body: DeviceStatus, token=Depends(device_token)):
         return pairing.sync(store, token, body.account_ref)
+
+    @api.post("/device/relay/status")
+    def relay_status(body: Fragment, token=Depends(device_token)):
+        return tenant_relay.process(store, token, body.model_dump(mode="json"))
+
+    @api.post("/device/relay")
+    def relay_submit(body: Submit, token=Depends(device_token)):
+        return tenant_relay.process(store, token, body.model_dump(mode="json"))
 
     @api.put("/device/sources")
     def select(body: Selection, token=Depends(device_token)):

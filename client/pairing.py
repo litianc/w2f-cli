@@ -1,4 +1,4 @@
-"""Isolated v0.5 control client. No collector database, archive or delivery calls."""
+"""Isolated v0.5 device authorization. No legacy state or archive calls."""
 from datetime import datetime, timezone
 import fcntl
 import hmac
@@ -15,8 +15,44 @@ import urllib.request
 import uuid
 
 from client.collector import CollectionError
-from client.enroll import save
-from client.upload import NoRedirect, prepare_endpoint, private_json
+from client.enroll import save as atomic_save
+from client.upload import NoRedirect, prepare_endpoint, private_json, private_write
+
+
+def device_key(path):
+    key = path.with_name("device.key")
+    if key.is_symlink() or key.stat().st_mode & 0o077:
+        raise ValueError()
+    return key.read_bytes()
+
+
+def save(path, state):
+    # Keep credentials out of even the short-lived atomic replacement file.
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    key = path.with_name("device.key")
+    if not key.exists():
+        private_write(key, secrets.token_bytes(32))
+    cipher = AESGCM(device_key(path))
+    sealed = dict(state, sealed=True)
+    for field in ("token", "local_key"):
+        nonce = secrets.token_bytes(12)
+        sealed[field] = (nonce + cipher.encrypt(nonce, state[field].encode(), field.encode())).hex()
+    atomic_save(path, sealed)
+
+
+def load(path):
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    state = private_json(path)
+    if state.pop("sealed", False):
+        cipher = AESGCM(device_key(path))
+        for field in ("token", "local_key"):
+            data = bytes.fromhex(state[field])
+            try:
+                state[field] = cipher.decrypt(data[:12], data[12:], field.encode()).decode()
+            except InvalidTag:
+                raise ValueError() from None
+    return state
 
 
 def register(sub):
@@ -67,6 +103,8 @@ def request(root, state, path, **data):
         error.close()
         if error.code == 401:
             raise CollectionError("device_unauthorized", "设备尚未配对或授权已失效") from None
+        if 500 <= error.code < 600:
+            raise CollectionError("pairing_unconfirmed", "服务暂不可用，已暂停") from None
         if error.code == 429:
             raise CollectionError("pairing_rate_limit", "配对请求过多，请稍后重新申请") from None
         raise CollectionError("pairing_rejected", "请求被拒绝，请检查配对码和设备授权") from None
@@ -117,7 +155,7 @@ def accept(path, state, body):
     return dict(result, sources=state["sources"])
 
 
-def synchronize(root, args):
+def synchronize(root, args, *, identities=None):
     path = root / "pairing.json"
     new = not path.exists()
     if new:
@@ -135,7 +173,7 @@ def synchronize(root, args):
         # Persist the proof before the first POST. Never save the six-digit code.
         save(path, state)
     else:
-        state = private_json(path)
+        state = load(path)
         if args.command == "pair":
             endpoint = prepare_endpoint(root, args.url, args.ca_file)
             if (any(endpoint[k] != state[k] for k in endpoint)
@@ -154,7 +192,9 @@ def synchronize(root, args):
             # Retry after an outage even if the old account reappears. Don't upload the new identity.
             request(root, state, "device")
             raise CollectionError("account_changed", "账号已切换，请在新目录重新配对")
-        available = {reference(state, "group", g) for g in groups}
+        available = {reference(state, "group", g): g for g in groups}
+        if identities is not None:
+            identities.update(available)
         selected = [ref for ref in state["sources"] if ref in available]
         if args.command == "pair-sources":
             if "device_id" not in state:
@@ -163,7 +203,12 @@ def synchronize(root, args):
             if (not isinstance(consent, list) or len(consent) > 10 or len(set(consent)) != len(consent)
                     or any(g not in groups for g in consent)):
                 raise CollectionError("invalid_consent", "仅可明确选择当前账号可见的群，最多十个")
-            selected = [reference(state, "group", g) for g in consent]
+            requested = [reference(state, "group", g) for g in consent]
+            if state["pending_sources"] and set(requested) - set(selected):
+                # A new consent must never overwrite an unacknowledged removal.
+                body = request(root, state, "device/sources", account_ref=actual, sources=selected)
+                accept(path, state, body)
+            selected = requested
         if selected != state["sources"] or args.command == "pair-sources":
             state.update(sources=selected, pending_sources=True)
             save(path, state)
@@ -195,6 +240,9 @@ def run(args):
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        if args.command == "relay":
+            from client.relay import tick
+            return tick(root, args)
         return synchronize(root, args)
     finally:
         os.close(fd)

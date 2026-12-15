@@ -48,6 +48,10 @@ def main():
     if sys.platform != 'win32':
         from client import pairing
         pairing.register(sub)
+        relay = sub.add_parser("relay", help="按 v0.5 白名单同步增量文本，默认单轮")
+        relay.add_argument("--interval", type=int, help="持续运行的轮间秒数")
+        relay.add_argument("--rounds", type=int, help="指定持续运行的轮数")
+        relay.add_argument("--cleanup-only", action="store_true", help="离线清理到期待投")
     register_mac_subparser(sub)
     a = parser.parse_args()
     if a.command == 'mac':
@@ -55,6 +59,9 @@ def main():
     if not a.state_dir:
         parser.error('the following arguments are required: --state-dir')
     try:
+        if a.command == "relay":
+            from client.relay import run
+            return run(a)
         if a.command in {'pair', 'pair-status', 'pair-sources'}:
             print(json.dumps(pairing.run(a), ensure_ascii=False))
             return 0
