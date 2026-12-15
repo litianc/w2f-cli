@@ -1,4 +1,4 @@
-"""v0.5 bounded text relay. No raw source rows, targets or legacy collector database."""
+"""v0.5 bounded relay. No raw source rows, targets or legacy collector database."""
 from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
@@ -6,6 +6,7 @@ from copy import copy
 from datetime import datetime
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -13,7 +14,8 @@ import time
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from client import device_state, pairing
+from client import device_state, pairing, relay_media
+from w2f_protocol.relay_media import LABEL, TTL
 from client.collector import CollectionError, Collector
 from w2f_protocol.media import is_ordinary_text, parse_reply_metadata
 from w2f_protocol.relay import encode, fingerprint, LIFETIME, MAX_PARTS, MESSAGE_ID, PART_BYTES
@@ -24,7 +26,7 @@ MAX_PENDING = 4096
 WORKERS = 4
 QUANTUM = 32
 
-SCHEMA = """
+SCHEMA = relay_media.SCHEMA + """
 CREATE TABLE IF NOT EXISTS streams(
     binding TEXT PRIMARY KEY, cursor INTEGER NOT NULL, high INTEGER, anchor_time INTEGER, anchor_id INTEGER);
 CREATE TABLE IF NOT EXISTS pending(
@@ -45,7 +47,7 @@ def authorize(root, args, binding=None):
     return pairing.load(root/"pairing.json"), groups
 
 
-def fragments(state, binding, row, expires):
+def fragments(state, binding, row, expires, media_expires=None):
     # IDs are domain-separated per device and immutable binding. Never serialize
     # the sender, source, preview, resource descriptors or the original XML.
     scope = binding["binding_id"]
@@ -53,14 +55,17 @@ def fragments(state, binding, row, expires):
     def ref(kind, value):
         return pairing.reference(state, scope + "/" + kind, str(value)) if value and value != "0" else None
 
-    if is_ordinary_text(row):
+    media_kind = relay_media.kind(row)
+    if media_kind:
+        text, parent = LABEL[media_kind], None
+    elif is_ordinary_text(row):
         text, parent = row["text"], None
     elif row.get("kind_name") in {"text", "quote", "reply", "appmsg"}:
         reply = parse_reply_metadata(row) or {}
-        text = reply.get("reply_body")
+        text = reply.get("reply_body") or "[暂不支持的消息]"
         parent = ref("server", reply.get("reply_to_server_id")) or ref("local", reply.get("reply_to_local_id"))
     else:
-        return
+        text, parent = "[暂不支持的消息]", None
     if not text:
         return
     parts = split_text(text, PART_BYTES)
@@ -70,6 +75,8 @@ def fragments(state, binding, row, expires):
         item = dict(binding_id=scope, account_ref=state["account_ref"], source_ref=binding["source_ref"],
                     event=ref("local", row["local_id"]), alias=ref("server", row.get("server_id")),
                     parent=parent, part=index, total=len(parts), expires=expires)
+        if media_kind:
+            item.update(media_kind=media_kind, media_expires=media_expires or int(time.time()) + TTL)
         item["digest"] = fingerprint(state["token"], item, chunk)
         yield item, chunk
 
@@ -105,13 +112,19 @@ def collect(db, root, args, binding, stats, sync=authorize):
             db.execute("INSERT INTO streams(binding,cursor) VALUES(?,?)", (scope, high))
         stats["initialized"] += 1
         return
-    expires = min(int(time.time()) + LIFETIME, int(datetime.fromisoformat(binding["expires_at"]).timestamp()))
+    now = int(time.time())
+    expires = min(now + LIFETIME, int(datetime.fromisoformat(binding["expires_at"]).timestamp()))
+    media_expires = now + getattr(args, "media_ttl", TTL)
     cipher = AESGCM(bytes.fromhex(pairing.reference(state, "relay", scope)))
     with db:
         db.execute("BEGIN IMMEDIATE")
         size, count = db.execute("SELECT coalesce(sum(length(ciphertext)),0),count(*) FROM pending").fetchone()
         for row in page["messages"]:
-            for item, text in fragments(state, binding, row, expires):
+            for item, text in fragments(state, binding, row, expires, media_expires):
+                if "media_kind" in item and not relay_media.stage(db, state, row, item):
+                    stats["media_overflow"] += 1
+                    del item["media_kind"], item["media_expires"], item["digest"]
+                    item["digest"] = fingerprint(state["token"], item, text)
                 header, nonce = encode(item), os.urandom(12)
                 blob = nonce + cipher.encrypt(nonce, text.encode(), header)
                 size += len(blob)
@@ -188,14 +201,17 @@ def send_head(db, root, args, binding, stats, sync, row):
     if outcome not in {"delivered", "expired"}:
         return False
     with db:
+        if "media_kind" in item and outcome == "delivered":
+            relay_media.acknowledge(db, state, item, result["message_id"])
         db.execute("DELETE FROM pending WHERE seq=? AND identity=?", (row["seq"], row["identity"]))
     return True
 
 
-def sweep(db):
+def sweep(db, stats):
     now = time.time()
     with db:
         db.execute("DELETE FROM pauses WHERE resume<=?", (now,))
+        stats["media_expired"] += db.execute("DELETE FROM relay_media WHERE expires<=?", (now,)).rowcount
         return db.execute("DELETE FROM pending WHERE expires<=?", (now,)).rowcount
 
 
@@ -212,6 +228,8 @@ def rotate(db, path, root, args, bindings, stats):
     # Synchronization owns the single pairing file. Reader pages and remote
     # delivery run independently, with one outstanding task per binding.
     identity = threading.Lock()
+    started = time.time()
+    media_turns = Counter()
 
     def sync(*params):
         with identity:
@@ -231,6 +249,9 @@ def rotate(db, path, root, args, bindings, stats):
             if not collected:
                 collect(worker, root, args, binding, counts, sync)
                 return counts, not counts["retry"], True
+            if media_turns[scope] < relay_media.QUANTUM:
+                media_turns[scope] += 1
+                return counts, relay_media.step(worker, root, args, binding, sync, started, counts), True
             return counts, False, True
 
     with db:
@@ -245,7 +266,7 @@ def rotate(db, path, root, args, bindings, stats):
                 binding, collected, sent = ready.popleft()
                 active[pool.submit(step, binding, collected)] = binding, sent
             done, _ = wait(active, timeout=1, return_when=FIRST_COMPLETED)
-            stats["expired"] += sweep(db)
+            stats["expired"] += sweep(db, stats)
             for future in done:
                 binding, sent = active.pop(future)
                 try:
@@ -272,15 +293,22 @@ def rotate(db, path, root, args, bindings, stats):
 def tick(root, args):
     if not (root/"pairing.json").is_file():
         raise ValueError()
+    # The exclusive device lock has already verified all entries. Only
+    # atomic_write's interrupted private replacements can be orphaned here.
+    for path in root.iterdir():
+        if re.fullmatch(r"\.w2f-[a-z0-9_]{8}\.tmp", path.name):
+            path.unlink()
     path = device_state.database_path(root)
     stats = dict.fromkeys("initialized delivered retry expired failed unknown received absent".split(), 0)
+    stats.update(dict.fromkeys(relay_media.COUNTERS, 0))
     with closing(connect(path)) as db:
         db.executescript(SCHEMA)
-        stats["expired"] = sweep(db)
+        stats["expired"] = sweep(db, stats)
         if not args.cleanup_only:
             state, _ = authorize(root, args)
             rotate(db, path, root, args, state["bindings"], stats)
-        return dict(stats, pending=db.execute("SELECT count(*) FROM pending").fetchone()[0])
+        return dict(stats, pending=db.execute("SELECT count(*) FROM pending").fetchone()[0],
+                    media_pending=db.execute("SELECT count(*) FROM relay_media").fetchone()[0])
 
 
 def run(args):

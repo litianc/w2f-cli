@@ -52,13 +52,16 @@ def main():
     register.add_argument('--code-file',help='私有 JSON 文件，只有 code 字段；省略时隐藏输入')
     from client import pairing
     pairing.register(sub)
-    relay = sub.add_parser("relay", help="按 v0.5 白名单同步增量文本，默认单轮")
+    relay = sub.add_parser("relay", help="按 v0.5 白名单同步增量文本、图片及文件，默认单轮")
+    relay.add_argument("--media-ttl", type=int, default=1800, help="新媒体待补期限，1 至 1800 秒")
     relay.add_argument("--interval", type=int, help="持续运行的轮间秒数")
     relay.add_argument("--rounds", type=int, help="指定持续运行的轮数")
     relay.add_argument("--cleanup-only", action="store_true", help="离线清理到期待投")
     register_mac_subparser(sub)
     a = parser.parse_args()
     if a.command == 'relay':
+        if not 1 <= a.media_ttl <= 1800:
+            relay.error('--media-ttl 必须是 1 至 1800 的整数')
         if a.interval is not None and not 1 <= a.interval <= 3600:
             relay.error('--interval 必须是 1 至 3600 的整数')
         if a.rounds is not None and (a.rounds < 1 or a.interval is None):

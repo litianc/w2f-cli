@@ -13,7 +13,8 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field
 import psycopg
 
-from cloud import tenant_pairing as pairing, tenant_relay, tenant_schedule
+from cloud import tenant_pairing as pairing, tenant_relay, tenant_schedule, tenant_media
+from w2f_protocol.relay_media import PATH as MEDIA_PATH
 from w2f_protocol.relay import API_PREFIX, HEADER, MAX_PARTS, PART_BYTES, PROTOCOL
 from cloud.store import StoreError
 from cloud.tenant_access import Tenant, TenantAccessStore
@@ -88,6 +89,24 @@ class Fragment(RelayBinding):
     total: int = Field(ge=1, le=MAX_PARTS)
     expires: int = Field(ge=0, le=2**40)
     digest: Reference
+    media_kind: Literal["image", "file"] | None = None
+    media_expires: int | None = Field(default=None, ge=0, le=2**40)
+
+
+class Media(RelayBinding):
+    event: Reference
+    media_kind: Literal["image", "file"]
+    media_slot: Literal["original"]
+    expires: int = Field(ge=0, le=2**40)
+    digest: Reference
+
+
+class Reject(Media):
+    reason: Literal["media_corrupt", "media_oversize"]
+
+
+class Original(Media):
+    parent_message_id: str | None = Field(pattern=r"^om_[A-Za-z0-9_-]{1,128}$", repr=False)
 
 
 class Submit(Fragment):
@@ -157,7 +176,10 @@ def create_tenant_app(settings):
         try:
             if request.scope["query_string"]:
                 raise StoreError("invalid_request", 422)
-            if request.url.path.startswith(API_PREFIX + "/") and request.method in ("POST", "PUT"):
+            if request.url.path == MEDIA_PATH and request.method == "POST":
+                if request.headers.get("content-type") != "application/octet-stream":
+                    raise StoreError("binary_required", 415)
+            elif request.url.path.startswith(API_PREFIX + "/") and request.method in ("POST", "PUT"):
                 if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
                     raise StoreError("json_required", 415)
                 size = request.headers.get("content-length", "")
@@ -307,11 +329,23 @@ def create_tenant_app(settings):
 
     @api.post("/device/relay/status")
     async def relay_status(body: Fragment, token=Depends(device_token)):
-        return await tenant_relay.process(store, admission, token, body.model_dump(mode="json"))
+        return await tenant_relay.process(store, admission, token, body.model_dump(mode="json", exclude_unset=True))
 
     @api.post("/device/relay")
     async def relay_submit(body: Submit, token=Depends(device_token)):
-        return await tenant_relay.process(store, admission, token, body.model_dump(mode="json"))
+        return await tenant_relay.process(store, admission, token, body.model_dump(mode="json", exclude_unset=True))
+
+    @api.post("/device/relay/media/status")
+    async def media_status(body: Media, token=Depends(device_token)):
+        return await admission.read(tenant_media.status, store, token, body.model_dump(mode="json"))
+
+    @api.post("/device/relay/media/reject")
+    async def media_reject(body: Reject, token=Depends(device_token)):
+        return await admission.read(tenant_media.status, store, token, body.model_dump(mode="json"))
+
+    @api.post("/device/relay/media")
+    async def media_submit(request: Request, token=Depends(device_token)):
+        return await tenant_media.process(store, admission, token, request, Original)
 
     @api.put("/device/sources")
     def select(body: Selection, token=Depends(device_token)):

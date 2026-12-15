@@ -10,6 +10,7 @@ from cloud.feishu import DeliveryError
 from cloud.store import StoreError
 from cloud.tenant_access import digest
 from w2f_protocol.relay import fingerprint, PART_BYTES, LIFETIME
+from w2f_protocol.relay_media import LABEL, TTL
 
 
 MIGRATION = """
@@ -30,7 +31,9 @@ UPDATE access_schema SET version=3;
 
 
 def cleanup(store):
+    from cloud import tenant_media
     with store.connection() as db:
+        tenant_media.cleanup(db)
         db.execute("DELETE FROM access_budgets WHERE refilled_at<=clock_timestamp()")
         db.execute("DELETE FROM access_cooldowns WHERE resume_at<=clock_timestamp()")
         db.execute("""UPDATE access_relay SET state='expired',retry_at=NULL
@@ -59,7 +62,8 @@ def authorization(db, token, item, *, sending=False):
         (owner["id"], hashed, item["account_ref"], item["binding_id"], item["source_ref"])).fetchone()
     if not row:
         raise StoreError("binding_unauthorized", 403)
-    if item.get("expires", 0) > row["now"] + LIFETIME + 30:
+    lifetime = TTL if "media_slot" in item else LIFETIME
+    if item.get("expires", 0) > row["now"] + lifetime + 30:
         raise StoreError("invalid_deadline", 422)
     return row
 
@@ -136,6 +140,9 @@ def prepare(store, token, item, submit):
             if not submit:
                 return observed
             if observed["state"] == "absent":
+                if "media_kind" in item:
+                    from cloud import tenant_media
+                    tenant_media.register(db, app, item)
                 db.execute("""INSERT INTO access_relay(tenant_id,binding_id,event,part,total,alias,digest,expires,state)
                     VALUES(%s,%s,%s,%s,%s,%s,%s,%s,'received')""",
                     (*key, item["total"], item["alias"], item["digest"], item["expires"]))
@@ -211,6 +218,11 @@ def execute(store, scope, token, item, text):
 
 async def process(store, admission, token, item):
     text = item.pop("text", None)
+    if "media_kind" in item or "media_expires" in item:
+        if (item.get("media_kind") not in LABEL or not item.get("media_expires")
+                or item["part"] != 0 or item["total"] != 1 or item["parent"] is not None
+                or (text is not None and text != LABEL[item["media_kind"]])):
+            raise StoreError("invalid_fragment", 422)
     if "event" in item and (item["part"] >= item["total"] or (text is not None and (
             len(text.encode()) > PART_BYTES or fingerprint(
                 token, {k: v for k, v in item.items() if k != "digest"}, text) != item["digest"]))):

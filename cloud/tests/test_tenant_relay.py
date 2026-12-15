@@ -189,6 +189,45 @@ class RelayFixture(HTTPSFixture):
             if file.is_file() and file not in exclude:
                 check(file.read_bytes())
 
+    def cloud_launcher(self, marker):
+        import socket
+        import ssl
+        import httpx
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        self.url = "https://127.0.0.1:" + str(listener.getsockname()[1])
+        script = """
+import socket, sys, uvicorn
+from pathlib import Path
+from cloud.app import Settings, create_app
+from cloud.tenant_access import TenantAccessStore
+fd, path, port, url = sys.argv[1:]
+root = Path(path)
+s = Settings("v050-ci", "fixture", root, "fixture", "synthetic-test", "synthetic-test",
+             path, int(port), master_key_file=root/"keys.json", feishu_base_url=url)
+TenantAccessStore(s).migrate()
+config = uvicorn.Config(create_app(s), ssl_keyfile=str(root/"tls/server.key"),
+                        ssl_certfile=str(root/"tls/server.crt"), access_log=False, proxy_headers=False)
+uvicorn.Server(config).run(sockets=[socket.socket(fileno=int(fd))])
+"""
+        def launch():
+            process = subprocess.Popen([sys.executable, "-c", script, str(listener.fileno()), self.root,
+                str(self.store.settings.database_port), self.mock.base_url], pass_fds=(listener.fileno(),),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            def cleanup():
+                if process.poll() is None:
+                    process.terminate()
+                output = process.communicate(timeout=15)
+                self.assertFalse(any(marker.encode() in stream for stream in output))
+            self.addCleanup(cleanup)
+            with httpx.Client(verify=ssl.create_default_context(cafile=str(self.ca)), trust_env=False) as http:
+                self.assertEqual(http.get(self.url+"/health/ready", timeout=10).status_code, 200)
+            return process
+
+        return launch
 
 class Relay(RelayFixture):
     def test_two_apps_incremental_split_reply_and_privacy(self):
@@ -204,7 +243,8 @@ class Relay(RelayFixture):
                 self.cli(root, "relay", "--interval", "1", "--rounds", "2")
                 rows = self.messages(app)
                 self.assertGreater(len(rows), 2)
-                self.assertTrue("".join(r["text"] for r in rows[:-1]) == text)
+                self.assertTrue("".join(r["text"] for r in rows[:-2]) == text)
+                self.assertEqual(rows[-2]["text"], "[图片]")
                 self.assertTrue(rows[-1]["text"] == marker)
                 self.assertEqual(rows[-1]["parent_message_id"], rows[0]["message_id"])
                 self.assertTrue(all(r["receive_id"] == spec["chat_id"] for r in rows))
@@ -327,44 +367,8 @@ class Relay(RelayFixture):
             self.assertEqual(self.mock.count_requests("POST", "/open-apis/im/v1/messages", app), 1)
 
     def test_cloud_process_killed_after_recipient_before_commit(self):
-        import socket
-        import ssl
-        import httpx
-        listener = socket.socket()
-        self.addCleanup(listener.close)
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        self.url = "https://127.0.0.1:" + str(listener.getsockname()[1])
-        script = """
-import socket, sys, uvicorn
-from pathlib import Path
-from cloud.app import Settings, create_app
-from cloud.tenant_access import TenantAccessStore
-fd, path, port, url = sys.argv[1:]
-root = Path(path)
-s = Settings("v050-ci", "fixture", root, "fixture", "synthetic-test", "synthetic-test",
-             path, int(port), master_key_file=root/"keys.json", feishu_base_url=url)
-TenantAccessStore(s).migrate()
-config = uvicorn.Config(create_app(s), ssl_keyfile=str(root/"tls/server.key"),
-                        ssl_certfile=str(root/"tls/server.crt"), access_log=False, proxy_headers=False)
-uvicorn.Server(config).run(sockets=[socket.socket(fileno=int(fd))])
-"""
-        def launch():
-            process = subprocess.Popen([sys.executable, "-c", script, str(listener.fileno()), self.root,
-                str(self.store.settings.database_port), self.mock.base_url], pass_fds=(listener.fileno(),),
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-            def cleanup():
-                if process.poll() is None:
-                    process.terminate()
-                output = process.communicate(timeout=15)
-                self.assertFalse(any(marker.encode() in stream for stream in output))
-            self.addCleanup(cleanup)
-            with httpx.Client(verify=ssl.create_default_context(cafile=str(self.ca)), trust_env=False) as http:
-                self.assertEqual(http.get(self.url+"/health/ready", timeout=10).status_code, 200)
-            return process
-
         marker = secrets.token_hex(18)
+        launch = self.cloud_launcher(marker)
         first = launch()
         root, _, app, spec, binding = self.setup_device()
         self.mock.accepted.clear()
@@ -471,13 +475,13 @@ uvicorn.Server(config).run(sockets=[socket.socket(fileno=int(fd))])
         self.faults.corrupt = dict(part=2)
         self.cli(root, fail=True)
         self.assertEqual(len(self.messages(app)), 1)
-        self.assertEqual(self.pending(root), 3)
+        self.assertEqual(self.pending(root), 18)
         self.append(root, "later")
         self.cli(root)
-        self.assertTrue("".join(m["text"] for m in self.messages(app)) == text + "next")
+        self.assertTrue("".join(m["text"] for m in self.messages(app)) == text + "[暂不支持的消息]"*15 + "next")
         self.cli(root)
         self.assertEqual(self.messages(app)[-1]["text"], "later")
-        self.assertEqual(len(self.faults.requests), 5)
+        self.assertEqual(len(self.faults.requests), 20)
 
     def test_concurrent_duplicate_and_rejected_malformed_or_revoked(self):
         from concurrent.futures import ThreadPoolExecutor

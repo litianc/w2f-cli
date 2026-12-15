@@ -87,7 +87,11 @@ class TenantAccessStore(Database):
             if versions == [{"version": 3}]:
                 from cloud.tenant_schedule import MIGRATION
                 db.execute(MIGRATION)
-            elif versions != [{"version": 4}]:
+                versions = [{"version": 4}]
+            if versions == [{"version": 4}]:
+                from cloud.tenant_media import MIGRATION
+                db.execute(MIGRATION)
+            elif versions != [{"version": 5}]:
                 raise StoreError("access_schema_version", 503)
 
     def rewrap(self):
@@ -130,7 +134,7 @@ class TenantAccessStore(Database):
         with self.connection() as db:
             return required(db.execute("""SELECT (SELECT count(*) FROM access_tenants) AS tenants,
                 (SELECT count(*) FROM access_sessions WHERE expires_at>clock_timestamp()) AS sessions
-                FROM access_schema WHERE version=4""").fetchone())
+                FROM access_schema WHERE version=5""").fetchone())
 
     @staticmethod
     def _issue(db, tenant):

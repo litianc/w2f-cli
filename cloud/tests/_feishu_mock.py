@@ -371,6 +371,9 @@ class FeishuMockServer:
                             body=dict(fields=fields, files={k: dict(filename=v['filename'], byte_size=len(v['data'])) for k, v in files.items()}),
                         ))
                         mode = outer.fail_once_modes.pop(f'{app_id}:{path}', None) or outer.app_modes.get(app_id, 'success')
+                    if mode == 'hold_upload':
+                        outer.accepted.set()
+                        outer.release.wait(12)
                     if mode in {'media_rate', 'rate'}:
                         self.reply(429, dict(code=230020, msg='rate limited'))
                         return
@@ -598,6 +601,11 @@ class FeishuMockServer:
                                 uuid=body.get('uuid'),
                                 message_id=msg_id,
                             ))
+                    if chat_mode == 'hold_reply':
+                        outer.accepted.set()
+                        outer.release.wait(12)
+                        self.close_connection = True
+                        return
                     self.reply(200, dict(code=0, data=dict(message_id=msg_id)))
                     return
 

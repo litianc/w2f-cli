@@ -27,6 +27,19 @@ class Throttled(DeliveryError):
 
 
 class ProbeTransport(Feishu):
+    def _request_multipart(self, *args, **kwargs):
+        status, body, headers = super()._request_multipart(*args, **kwargs)
+        if status == 429 or (status < 500 and body.get("code") in (230020, 99991400)):
+            level = headers.get("X-RateLimit-Scope")
+            if level not in ("tenant", "application", "chat"):
+                level = "application"
+            raise Throttled(level, retry_after(headers.get("Retry-After", "").strip(), self.clock()))
+        if status >= 500:
+            # Explicit server failure at the resource endpoint only. A lost
+            # response or malformed upload receipt remains unknown.
+            raise Throttled("application", 5)
+        return status, body, headers
+
     def _request(self, path, *args, **kwargs):
         # Preserve explicit permission errors even for legacy methods which
         # normally collapse them to an ambiguous send or authentication error.
