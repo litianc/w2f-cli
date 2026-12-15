@@ -669,8 +669,29 @@ def run_resident_loop(
         }
 
     lock = InstanceLock(norm_state, profile=valid_profile, service_dir=norm_service)
+    event = stop_event or threading.Event()
+    shutdown_signal = {'name': None}
+    previous_handlers = {}
+
+    def _handle_signal(signum, _frame):
+        try:
+            shutdown_signal['name'] = signal.Signals(signum).name
+        except ValueError:
+            shutdown_signal['name'] = str(signum)
+        event.set()
+
+    def restore_handlers():
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
+
+    # stop_service can signal us as soon as acquire publishes our PID.
+    acquired = False
     try:
+        if install_signal_handlers and threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous_handlers[sig] = signal.signal(sig, _handle_signal)
         lock.acquire()
+        acquired = True
     except LockContentionError as exc:
         return {
             'ok': False,
@@ -684,23 +705,10 @@ def run_resident_loop(
             'cycles_completed': 0,
             'exit_code': 2,
         }
+    finally:
+        if not acquired:
+            restore_handlers()
 
-    event = stop_event or threading.Event()
-    shutdown_signal = {'name': None}
-    previous_handlers = {}
-    if install_signal_handlers and threading.current_thread() is threading.main_thread():
-        def _handle_signal(signum, _frame):
-            try:
-                shutdown_signal['name'] = signal.Signals(signum).name
-            except ValueError:
-                shutdown_signal['name'] = str(signum)
-            event.set()
-
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            previous_handlers[sig] = signal.getsignal(sig)
-            signal.signal(sig, _handle_signal)
-
-    uploader = None if local_only else uploader_factory(collector, clock=clock)
     cycles_completed = 0
     consecutive_errors = 0
     attention_required = None
@@ -713,12 +721,13 @@ def run_resident_loop(
     shutdown_reason = 'max_cycles'
 
     try:
+        uploader = None if local_only else uploader_factory(collector, clock=clock)
         _update_service_state(
             norm_service,
             profile=valid_profile,
             state_dir=str(norm_state),
             service_dir=str(norm_service),
-            user_stopped=False,
+            **({'user_stopped': False} if ignore_stopped else {}),
             running_pid=os.getpid(),
             last_started_at=clock(),
             attention_required=None,
@@ -855,8 +864,7 @@ def run_resident_loop(
             })
         finally:
             lock.release()
-            for sig, handler in previous_handlers.items():
-                signal.signal(sig, handler)
+            restore_handlers()
 
     return sanitize_diagnostics({
         'ok': True,

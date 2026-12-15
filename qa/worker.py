@@ -25,6 +25,7 @@ PLATFORM_EXCLUSIONS = {
     'test_mac_client_service.LaunchAgentLifecycleTests.test_start_stop_autostart_status_and_dry_run': {'win32'},
     'test_mac_client_service.LaunchAgentLifecycleTests.test_stop_signals_foreign_lock_holder_and_uninstall_preserves_all_local_data': {'win32'},
     'test_mac_client_service.ResidentLoopAndSignalTests.test_requires_enrollment_unless_local_only': {'win32'},
+    'test_mac_client_service.ResidentLoopAndSignalTests.test_sigterm_as_soon_as_lock_pid_is_visible': {'win32'},
     'test_mac_client_service.ResidentLoopAndSignalTests.test_subprocess_collect_contention_and_graceful_sigterm': {'win32'},
     'test_mac_client_service.ResidentLoopAndSignalTests.test_attention_error_stops_cleanly_and_retryable_uses_backoff': {'win32'},
     'test_mac_client_service.ResidentLoopAndSignalTests.test_stop_event_during_collect_skips_upload_and_cli_state_dir_positions': {'win32'},

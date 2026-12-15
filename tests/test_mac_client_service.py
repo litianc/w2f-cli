@@ -512,6 +512,35 @@ class ResidentLoopAndSignalTests(MacServiceTestBase):
         self.assertEqual(res['status'], 'not_enrolled')
         self.assertEqual(res['exit_code'], 1)
 
+    def test_sigterm_as_soon_as_lock_pid_is_visible(self):
+        self.init_client()
+        # Signal the fixture itself at the first observable lock boundary, before
+        # acquire() returns to the resident loop. Never signal the test runner.
+        program = """
+import os, runpy, signal
+from client.mac_service import InstanceLock, _update_service_state
+acquire = InstanceLock.acquire
+def stop_immediately(lock):
+    acquire(lock)
+    _update_service_state(lock.service_dir, user_stopped=True)
+    os.kill(os.getpid(), signal.SIGTERM)
+    return lock
+InstanceLock.acquire = stop_immediately
+runpy.run_module('client', run_name='__main__', alter_sys=True)
+"""
+        proc = subprocess.run(
+            [sys.executable, '-c', program, '--state-dir', str(self.state_dir),
+             'mac', 'run', '--service-dir', str(self.service_dir), '--local-only', '--max-cycles', '1'],
+            cwd=ROOT, env=self.env, capture_output=True, text=True, encoding='utf-8', timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertEqual(result['signal'], 'SIGTERM')
+        self.assertEqual(result['cycles_completed'], 0)
+        state = json.loads((self.service_dir / 'service-state.json').read_text(encoding='utf-8'))
+        self.assertTrue(state['user_stopped'])
+        self.assertFalse(inspect_lock(self.state_dir, self.service_dir)['locked'])
+
     def test_subprocess_collect_contention_and_graceful_sigterm(self):
         self.write_source_rows(1)
         self.init_client()
