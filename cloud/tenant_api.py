@@ -1,4 +1,5 @@
 """Explicit allowlist for the isolated self-hosted environment."""
+import re
 import secrets
 from typing import Annotated, Literal
 from uuid import UUID
@@ -10,6 +11,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field
 import psycopg
 
+from cloud import tenant_pairing as pairing
 from cloud.store import StoreError
 from cloud.tenant_access import Tenant, TenantAccessStore
 from cloud.tenant_preflight import ProbeTransport
@@ -57,6 +59,39 @@ class State(Body):
 class Check(Body):
     email: str | None = Field(default=None, pattern=r"^[^\s@]+@[^\s@]+$", max_length=254, repr=False)
     confirm_side_effects: bool = False
+
+
+Reference = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+Identifier = Annotated[UUID, Field(strict=False)]
+
+
+class DeviceStatus(Body):
+    account_ref: Reference
+
+
+class Pair(DeviceStatus):
+    pairing_id: Identifier
+    code: str = Field(pattern=r"^[0-9]{6}$", repr=False)
+
+
+class Selection(DeviceStatus):
+    sources: list[Reference] = Field(max_length=10)
+
+
+class Binding(Body):
+    device_id: Identifier
+    application_id: Identifier
+    revision: int = Field(ge=1)
+    source_ref: Reference
+    chat_id: str = Field(pattern=r"^oc_[a-zA-Z0-9_]{1,128}$")
+    confirmed: bool
+
+
+def device_token(request: Request):
+    value = request.headers.get("authorization", "")
+    if not re.fullmatch(r"Device [a-zA-Z0-9_-]{43}", value):
+        raise StoreError("device_unauthorized", 401)
+    return value[7:]
 
 
 def create_tenant_app(settings):
@@ -190,6 +225,51 @@ def create_tenant_app(settings):
     @api.post("/apps/{item}/preflight")
     def check(item: UUID, body: Check, tenant: Current):
         return tenant.preflight(item, body.email, body.confirm_side_effects)
+
+    @api.post("/pairings")
+    def issue(body: Body, tenant: Current):
+        return pairing.issue(tenant)
+
+    @api.delete("/pairings/{item}")
+    def cancel(item: UUID, tenant: Current):
+        return pairing.cancel(tenant, item)
+
+    @api.post("/pair")
+    def pair(body: Pair, token=Depends(device_token)):
+        return pairing.redeem(store, token, body.pairing_id, body.code, body.account_ref)
+
+    @api.delete("/device")
+    def revoke_device(token=Depends(device_token)):
+        return pairing.sync(store, token, None)
+
+    @api.post("/device/status")
+    def device_status(body: DeviceStatus, token=Depends(device_token)):
+        return pairing.sync(store, token, body.account_ref)
+
+    @api.put("/device/sources")
+    def select(body: Selection, token=Depends(device_token)):
+        if len(set(body.sources)) != len(body.sources):
+            raise StoreError("invalid_request", 422)
+        return pairing.sync(store, token, body.account_ref, body.sources)
+
+    @api.get("/devices/{item}/sources")
+    def sources(item: UUID, tenant: Current):
+        return pairing.sources(tenant, item)
+
+    @api.delete("/devices/{item}")
+    def disable(item: UUID, tenant: Current):
+        return pairing.disable(tenant.db, tenant.id, item)
+
+    @api.post("/bindings")
+    def bind(body: Binding, tenant: Current):
+        if not body.confirmed:
+            raise StoreError("confirmation_required", 422)
+        return pairing.bind(tenant, body.device_id, body.source_ref, body.application_id,
+                            body.revision, body.chat_id)
+
+    @api.delete("/bindings/{item}")
+    def unbind(item: UUID, tenant: Current):
+        return pairing.unbind(tenant, item)
 
     Kind = Literal["devices", "bindings", "apps"]
 

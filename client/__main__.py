@@ -13,7 +13,7 @@ def main():
     for pipe in (sys.stdout, sys.stderr):
         if hasattr(pipe, 'reconfigure'):
             pipe.reconfigure(encoding='utf-8')
-    parser = argparse.ArgumentParser(description='v0.4.0 文本采集与端云上传')
+    parser = argparse.ArgumentParser(description='v0.4.0 采集与端云上传 / v0.5 自托管配对')
     parser.add_argument('--state-dir')
     sub = parser.add_subparsers(dest='command', required=True)
     init = sub.add_parser('init')
@@ -45,6 +45,9 @@ def main():
     for option in ('reader','account','probe-talker','url','ca-file'):
         register.add_argument('--'+option,required=True)
     register.add_argument('--code-file',help='私有 JSON 文件，只有 code 字段；省略时隐藏输入')
+    if sys.platform != 'win32':
+        from client import pairing
+        pairing.register(sub)
     register_mac_subparser(sub)
     a = parser.parse_args()
     if a.command == 'mac':
@@ -52,6 +55,9 @@ def main():
     if not a.state_dir:
         parser.error('the following arguments are required: --state-dir')
     try:
+        if a.command in {'pair', 'pair-status', 'pair-sources'}:
+            print(json.dumps(pairing.run(a), ensure_ascii=False))
+            return 0
         collector = Collector(a.state_dir)
         if a.command == 'enroll':
             from client.enroll import enroll

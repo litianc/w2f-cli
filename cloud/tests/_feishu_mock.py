@@ -76,7 +76,10 @@ class FeishuMockServer:
                     if mode == 'no_bot':
                         self.reply(400, dict(code=232025, msg='bot not enabled'))
                         return
-                    self.reply(200, dict(code=0, bot=dict(activate_status=2, app_name='MockBot', open_id='ou_verify_bot')))
+                    bot = dict(activate_status=1 if mode == 'bot_inactive' else 2, app_name='MockBot')
+                    if mode != 'bot_missing_id':
+                        bot['open_id'] = 'ou_verify_bot'
+                    self.reply(200, dict(code=0, bot=bot))
                     return
 
                 if path == '/open-apis/contact/v3/users/find_by_department':
@@ -278,6 +281,8 @@ class FeishuMockServer:
                         code=0,
                         data=dict(
                             chat_id=chat['chat_id'],
+                            chat_mode=chat.get('chat_mode', 'group'),
+                            external=chat.get('external', False),
                             name=chat['name'],
                             description=chat.get('description', ''),
                             owner_id=chat.get('owner_id', ''),

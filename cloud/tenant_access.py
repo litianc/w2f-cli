@@ -39,8 +39,9 @@ CREATE TABLE access_bindings(
 # Fixed projections only. Neither user input nor credential columns enter these queries.
 PROJECTIONS = {
     "apps": "SELECT id,enabled,revision,masked_app_id FROM access_apps",
-    "devices": "SELECT id,enabled FROM access_devices",
-    "bindings": "SELECT id,device_id,application_id,enabled FROM access_bindings",
+    "devices": "SELECT id,enabled,expires_at FROM access_devices",
+    "bindings": """SELECT id,id AS binding_id,id AS stream_id,device_id,application_id,source_ref,chat_id,enabled,expires_at
+                   FROM access_bindings""",
 }
 PASSWORD_SLOTS = threading.BoundedSemaphore(4)
 
@@ -74,7 +75,11 @@ class TenantAccessStore(Database):
                 raise StoreError("incompatible_database", 503)
             if not db.execute("SELECT to_regclass('public.access_schema') AS name").fetchone()["name"]:
                 db.execute(SCHEMA)
-            elif db.execute("SELECT version FROM access_schema").fetchall() != [{"version": 1}]:
+            versions = db.execute("SELECT version FROM access_schema").fetchall()
+            if versions == [{"version": 1}]:
+                from cloud.tenant_pairing import MIGRATION
+                db.execute(MIGRATION)
+            elif versions != [{"version": 2}]:
                 raise StoreError("access_schema_version", 503)
 
     def rewrap(self):
@@ -117,7 +122,7 @@ class TenantAccessStore(Database):
         with self.connection() as db:
             return required(db.execute("""SELECT (SELECT count(*) FROM access_tenants) AS tenants,
                 (SELECT count(*) FROM access_sessions WHERE expires_at>clock_timestamp()) AS sessions
-                FROM access_schema WHERE version=1""").fetchone())
+                FROM access_schema WHERE version=2""").fetchone())
 
     @staticmethod
     def _issue(db, tenant):
@@ -167,6 +172,8 @@ class TenantAccessStore(Database):
                 WHERE token_hash=%s AND tenant_id=%s AND expires_at>clock_timestamp()""",
                 (token_hash, tenant["id"])).fetchone():
                 raise StoreError("unauthorized", 401)
+            from cloud.tenant_pairing import expire
+            expire(db, tenant["id"])
             yield Tenant(db, self.settings, tenant["id"], tenant["app_limit"], token_hash)
 
 
@@ -227,6 +234,9 @@ class Tenant:
         else:
             self.db.execute("""UPDATE access_apps SET enabled=%s,revision=revision+1
                 WHERE tenant_id=%s AND id=%s""", (enabled, self.id, item))
+        # A changed credential or state needs explicit target confirmation again.
+        self.db.execute("UPDATE access_bindings SET enabled=false WHERE tenant_id=%s AND application_id=%s AND enabled",
+                        (self.id, item))
         return self.resources("apps", item)
 
     def preflight(self, item, email, confirm_side_effects):
