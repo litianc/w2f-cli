@@ -39,8 +39,9 @@ CREATE TABLE access_bindings(
 # Fixed projections only. Neither user input nor credential columns enter these queries.
 PROJECTIONS = {
     "apps": "SELECT id,enabled,revision,masked_app_id FROM access_apps",
-    "devices": "SELECT id,enabled,expires_at FROM access_devices",
-    "bindings": """SELECT id,id AS binding_id,id AS stream_id,device_id,application_id,source_ref,chat_id,enabled,expires_at
+    "devices": """SELECT id,enabled,expires_at,last_seen_at,
+        enabled AND last_seen_at IS NOT NULL AND last_seen_at>clock_timestamp()-interval '2 minutes' AS online FROM access_devices""",
+    "bindings": """SELECT id,id AS binding_id,id AS stream_id,device_id,application_id,source_ref,chat_id,enabled,paused,expires_at
                    FROM access_bindings""",
 }
 PASSWORD_SLOTS = threading.BoundedSemaphore(4)
@@ -89,6 +90,9 @@ class TenantAccessStore(Database):
                 db.execute(MIGRATION)
             elif versions != [{"version": 4}]:
                 raise StoreError("access_schema_version", 503)
+            # Independent additive console fields on the D schema.
+            db.execute("ALTER TABLE access_devices ADD COLUMN IF NOT EXISTS last_seen_at timestamptz")
+            db.execute("ALTER TABLE access_bindings ADD COLUMN IF NOT EXISTS paused boolean NOT NULL DEFAULT false")
 
     def rewrap(self):
         ring = Keyring(self.settings)
@@ -118,7 +122,19 @@ class TenantAccessStore(Database):
 
     def quotas(self):
         with self.connection() as db:
-            return db.execute("SELECT id AS tenant_id,app_limit FROM access_tenants ORDER BY id").fetchall()
+            return db.execute("""SELECT id AS tenant_id,app_limit,EXISTS (
+                SELECT 1 FROM access_cooldowns c WHERE c.tenant_id=t.id AND scope='admin'
+                AND resume_at>clock_timestamp()) AS limited FROM access_tenants t ORDER BY id""").fetchall()
+
+    def set_limit(self, tenant, limited):
+        with self.connection() as db:
+            required(db.execute("SELECT id FROM access_tenants WHERE id=%s FOR UPDATE", (tenant,)).fetchone())
+            if limited:
+                db.execute("""INSERT INTO access_cooldowns VALUES (%s,'admin',clock_timestamp()+interval '10 minutes')
+                    ON CONFLICT (tenant_id,scope) DO UPDATE SET resume_at=excluded.resume_at""", (tenant,))
+            else:
+                db.execute("DELETE FROM access_cooldowns WHERE tenant_id=%s AND scope='admin'", (tenant,))
+            return dict(limited=limited)
 
     def set_quota(self, tenant, limit):
         with self.connection() as db:
@@ -163,7 +179,8 @@ class TenantAccessStore(Database):
         if not row or not secrets.compare_digest(candidate, row["password_hash"]):
             raise StoreError("unauthorized", 401)
         with self.connection() as db:
-            db.execute("SELECT id FROM access_tenants WHERE id=%s FOR UPDATE", (row["id"],))
+            if not db.execute("SELECT id FROM access_tenants WHERE id=%s FOR UPDATE", (row["id"],)).fetchone():
+                raise StoreError("unauthorized", 401)
             db.execute("DELETE FROM access_sessions WHERE tenant_id=%s AND expires_at<=clock_timestamp()", (row["id"],))
             return self._issue(db, row["id"])
 

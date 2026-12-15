@@ -128,7 +128,7 @@ def permits(db, scope):
 def remaining(db, scope):
     return db.execute("""SELECT ceil(extract(epoch FROM max(resume_at)-clock_timestamp()))::bigint AS seconds
         FROM access_cooldowns WHERE tenant_id=%s AND scope=ANY(%s) AND resume_at>clock_timestamp()""",
-        (scope.tenant, list(scope.keys[1:]))).fetchone()["seconds"] or 0
+        (scope.tenant, ["admin", *scope.keys[1:]])).fetchone()["seconds"] or 0
 
 
 def pause(db, scope, level, seconds):
