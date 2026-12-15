@@ -329,8 +329,9 @@ def tick(root, args):
         raise ValueError()
     # The exclusive device lock has already verified all entries. Only
     # atomic_write's interrupted private replacements can be orphaned here.
+    # Accept both the original mkstemp suffix and the private NTFS creator.
     for path in root.iterdir():
-        if re.fullmatch(r"\.w2f-[a-z0-9_]{8}\.tmp", path.name):
+        if re.fullmatch(r"\.w2f-(?:[a-z0-9_]{8}|[0-9a-f]{32})\.tmp", path.name):
             path.unlink()
     path = device_state.database_path(root)
     stats = dict.fromkeys("initialized delivered retry expired failed unknown received absent".split(), 0)

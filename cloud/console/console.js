@@ -298,7 +298,7 @@ function applications(apps) {
 }
 function erase() {
   const confirm = input(), password = input("password");
-  ask("清除", "永久删除本租户账号、应用凭据、设备、配对码、白名单、绑定、文本回执及去重引用。全部登录和设备立即失效。已发请求无法撤回，飞书群、设备本地数据与备份不在清理范围。", async () => {
+  ask("清除", "永久删除本租户账号、应用凭据、设备、配对码、白名单、绑定、文本与媒体回执及去重引用。全部登录和设备立即失效。已发请求无法撤回，飞书群、设备本地数据与备份不在清理范围。", async () => {
     const body = {confirm:confirm.value, password:password.value};
     password.value = "";
     const data = await api("/account/erase", "POST", body);
@@ -376,6 +376,7 @@ function pairing(devices) {
 }
 
 async function selection(devices, apps, bindings) {
+  const duration = session.binding_minutes === 1440 ? "24 小时" : session.binding_minutes + " 分钟";
   const enabled = apps.filter(a => a.enabled);
   const items = [section(heading("仅绑定已同意的来源"),
     hint("先在已配对的客户端用 pair-sources 提交同意清单，再刷新。按客户端返回的摘要核对来源。默认全关，每次只授权一个群。"))];
@@ -393,7 +394,7 @@ async function selection(devices, apps, bindings) {
             change(path + "/state", "POST", {paused:!binding.paused}, binding.paused ? "已恢复投递" : "已暂停投递")),
             binding.paused ? null : button("手动续期", () => ask("续期",
               "重新验证来源 " + short(source) + " 和目标 " + short(binding.chat_id) +
-              "。从现在起授权最多 15 分钟，不延长待投内容的保留期限。", () =>
+              "。从现在起计算 " + duration + "，保留更晚的有效期限，最晚到设备到期。待投内容不续期。", () =>
                 change(path + "/renew", "POST", {confirmed:true}, "已续期，请核对授权截止时间。"))),
             button("解绑", () => ask("解绑", "停止该来源的采集授权与投递。原绑定的积压不会迁移，已发请求无法撤回。", () =>
               change(path, "DELETE", null, "绑定已解除")), "danger"))));
@@ -420,7 +421,7 @@ async function selection(devices, apps, bindings) {
           else body.chat_id = chat.value;
           ask("绑定", "授权来源 " + short(source) + " 通过 " + chosen.masked_app_id +
             (create.checked ? " 新建飞书私有群并邀请该邮箱对应成员。建群后无法自动回滚。" : " 投递到 " + chat.value + "。") +
-            "绑定最长有效 15 分钟，客户端首次运行 relay 只记录起点，之后开始镜像。", () =>
+            "绑定最长有效 " + duration + "，不超过设备期限。客户端首次运行 relay 只记录起点，之后开始镜像。", () =>
               change(create.checked ? "/bindings/create" : "/bindings", "POST", body, "已绑定。请在客户端运行 relay。", 3));
         }, field("授权来源 " + short(source), allow), field("发送应用", app),
         field("新建飞书群并邀请本人", create), target, member, small("绑定已有目标前，请先将机器人加入内部普通群。"))));
@@ -433,7 +434,7 @@ async function selection(devices, apps, bindings) {
 
 async function statusView(devices, bindings) {
   const rows = await api("/delivery");
-  const items = [section(heading("最近 24 小时"), hint("按云端收到的文本分片统计。最近同步为分片接收时间。待补仅含已收到或待重试的分片，不含设备本地待投。"),
+  const items = [section(heading("最近 24 小时"), hint("文本分片含占位消息，媒体原件单独统计。最近同步为分片接收时间。待补仅含云端已登记的任务。"),
     devices.filter(d => d.enabled).map(d => line("设备 " + short(d.id), d.online ? "在线" : "暂无心跳",
       small("最近心跳 " + when(d.last_seen_at)))))];
   if (!bindings.length) items.push(section(heading("暂无绑定"), hint("绑定白名单来源后，在客户端运行 relay。"),
@@ -451,7 +452,7 @@ async function statusView(devices, bindings) {
         "待补 " + count("received", "retry"), "失败 " + count("expired", "failed"), "待核对 " + count("unknown")),
       media ? heading("媒体原件 · 单独计数") : null,
       media ? line("成功 " + media.delivered, "待补 " + media.pending, "失败 " + media.failed,
-        "待核对 " + media.unknown, media.error_code || null) : null,
+        "待核对 " + media.unknown, ...media.error_codes) : null,
       count("unknown") ? hint("unknown · 结果未知，请先在飞书核对，勿重复发送。") : null,
       count("failed") ? hint("failed · 请核对机器人权限和目标群。") : null,
       count("expired") ? hint("expired · 已超过投递期限。") : null,

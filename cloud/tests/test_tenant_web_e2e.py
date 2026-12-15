@@ -13,11 +13,12 @@ from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from client import pairing
-from cloud.tests.test_tenant_relay import ADMIN, PASSWORD, READER, RelayFixture
+from cloud.tests.test_tenant_media import MediaFixture, PNG, SYNTHETIC
+from cloud.tests.test_tenant_relay import ADMIN, PASSWORD
 
 
 @unittest.skipUnless(os.environ.get("W2F_CONSOLE_E2E") == "1", "requires local Chromium")
-class Web(RelayFixture):
+class Web(MediaFixture):
     def setUp(self):
         super().setUp()
         from playwright.sync_api import sync_playwright
@@ -95,6 +96,26 @@ class Web(RelayFixture):
         credentials = [next(c["value"] for c in p.context.cookies() if c["name"] == "__Host-w2f")
                        for p in (a, extra)]
         state = pairing.load(devices[0]/"state/pairing.json")
+        root = devices[0]
+        for kind in ("image", "file", "file", "image"):
+            self.add(root, kind)
+        self.attach(root, 2, PNG)
+        self.attach(root, 3, b"")
+        with self.attach(root, 4, b"").open("wb") as stream:
+            stream.truncate(30*1024**2+1)
+        counts = self.cli(root)
+        self.assertEqual([counts[k] for k in ("media_delivered", "media_pending", "media_corrupt",
+                                              "media_oversize")], [1, 1, 1, 1])
+        self.click(a, "刷新")
+        a.get_by_text("成功 5", exact=True).wait_for()
+        media = a.get_by_text("媒体原件 · 单独计数", exact=True).locator("xpath=following-sibling::div[1]")
+        for label in ("成功 1", "待补 1", "失败 2", "待核对 0", "media_corrupt", "media_oversize"):
+            media.get_by_text(label, exact=True).wait_for()
+        self.capture(a, "media")
+        self.click(b, "刷新")
+        b.get_by_text("成功 1", exact=True).wait_for()
+        self.assertNotIn("media_corrupt", b.locator("body").inner_text())
+        self.assertNotIn("媒体原件 · 单独计数", b.locator("h2").all_text_contents())
         a.get_by_text("账号与数据").click()
         self.click(a, "清除本租户数据")
         self.capture(a, "erase")
@@ -110,11 +131,16 @@ class Web(RelayFixture):
         self.call("POST", "/device/relay/snapshot", "Device "+state["token"], 401, account_ref=state["account_ref"])
         self.assertFalse(self.query("SELECT 1 FROM access_bindings WHERE device_id=%s", state["device_id"]))
         self.assertFalse(self.query("SELECT 1 FROM access_relay WHERE binding_id=%s", state["bindings"][0]["binding_id"]))
+        self.assertFalse(self.query("SELECT 1 FROM access_relay_media WHERE binding_id=%s",
+                                    state["bindings"][0]["binding_id"]))
+        self.assertEqual(self.cli(root, fail=True)["error"]["code"], "device_unauthorized")
+        self.assertFalse(self.local(root, "SELECT 1 FROM relay_media"))
         self.assertEqual(len(self.query("SELECT 1 FROM access_apps")), 1)
         self.click(b, "3 选群绑定")
         self.click(b, "暂停投递")
         self.click(b, "恢复投递")
         self.click(b, "手动续期")
+        self.assertIn("24 小时", b.locator("dialog").inner_text())
         self.click(b, "确认续期")
         b.get_by_text("已续期", exact=False).wait_for()
         self.click(b, "4 投递状态")
@@ -221,7 +247,7 @@ class Web(RelayFixture):
         root.mkdir(mode=0o700)
         (root/"temp").mkdir()
         reader = root/"reader"
-        reader.write_text(f"#!{sys.executable}\n" + READER)
+        reader.write_text(f"#!{sys.executable}\n" + SYNTHETIC)
         reader.chmod(0o700)
         self.inputs[root] = dict(account="acct-"+self.mark, nickname="nick-"+self.mark, name="file-"+self.mark,
                                  groups=[self.group, "hidden@chatroom"], rows=[])
@@ -264,6 +290,7 @@ class Web(RelayFixture):
         else:
             page.get_by_label("目标群 ID").fill(chat)
         self.click(page, "建立绑定")
+        self.assertIn("24 小时", page.locator("dialog").inner_text())
         self.click(page, "确认绑定")
         page.get_by_text("暂无投递", exact=True).wait_for()
         self.assertEqual(self.cli(root)["initialized"], 1)

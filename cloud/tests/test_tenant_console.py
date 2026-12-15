@@ -1,4 +1,5 @@
 """Tenant console contracts through verified HTTPS and a private PostgreSQL cluster."""
+from dataclasses import replace
 import secrets
 import time
 
@@ -7,6 +8,11 @@ from w2f_protocol.relay import fingerprint
 
 
 class Console(HTTPSFixture):
+    @classmethod
+    def configure(cls, settings):
+        # Keep the original P1 15-minute contract under an explicit short policy.
+        return replace(settings, binding_minutes=15)
+
     def deliver(self, owner):
         target, _ = self.app(owner)
         device, auth, account = self.pair(owner)
@@ -96,14 +102,14 @@ class Console(HTTPSFixture):
         self.assertEqual(len(self.call("GET", "/devices", owner)), 2)
         result = browser.post(path, json=body)
         self.assertEqual(result.status_code, 200)
-        self.assertEqual(result.json(), dict(erased=True, devices=2, apps=1, bindings=1, fragments=1))
+        self.assertEqual(result.json(), dict(erased=True, devices=2, apps=1, bindings=1, fragments=1, media=0))
         self.assertFalse(browser.cookies)
         self.call("GET", "/session", owner, 401)
         self.call("POST", "/login", status=401, **login)
         for token, value in [(auth, account), (second, ref)]:
             self.call("POST", "/device/relay/snapshot", token, 401, account_ref=value)
         self.call("POST", "/pair", auth, 403, account_ref=account, **ticket)
-        for table in ("sessions", "apps", "devices", "bindings", "relay", "targets", "pairings", "budgets", "cooldowns"):
+        for table in ("sessions", "apps", "devices", "bindings", "relay", "relay_media", "targets", "pairings", "budgets", "cooldowns"):
             self.assertFalse(self.query(f"SELECT 1 FROM access_{table} WHERE tenant_id=%s", session["tenant_id"]))
         self.assertEqual(self.call("GET", "/delivery", other), before)
         self.assertTrue(self.call("POST", "/device/status", live, account_ref=other_ref)["bindings"])

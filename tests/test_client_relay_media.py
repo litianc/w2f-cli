@@ -89,12 +89,15 @@ class LocalMedia(unittest.TestCase):
                 relay_media.open_job(state, dict(row) | dict(expires=1801))
         temp = self.root/".w2f-abcd1234.tmp"
         device_state.atomic_write(temp, b"interrupted replacement")
+        current = self.root/(".w2f-" + "a1"*16 + ".tmp")
+        device_state.atomic_write(current, b"interrupted replacement")
         other = self.root/"other.tmp"
         device_state.atomic_write(other, b"unrelated")
         args = Namespace(state_dir=self.root, command="relay", cleanup_only=True)
         with patch("client.relay.time.time", return_value=1799):
             self.assertEqual(pairing.run(args)["media_pending"], 1)
         self.assertFalse(temp.exists())
+        self.assertFalse(current.exists())
         self.assertTrue(other.exists())
         with patch("client.relay.time.time", return_value=1800):
             self.assertEqual(pairing.run(args)["media_expired"], 1)

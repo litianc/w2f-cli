@@ -35,3 +35,27 @@ class CIPublishingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaisesRegex(ValueError, 'No test reports'):
                 publish_reports(root, 'owner/repo')
+
+
+class WindowsInventoryTests(unittest.TestCase):
+    def test_relay_media_mandatory_in_all_three_rounds(self):
+        from qa.windows_client import check_rounds
+
+        counts = dict(startup=3, device_state=9, device_https=2, collection=11,
+                      media=7, recovery=4, relay_media=4)
+        checks = [dict(id=f'unit.test_client_{name}.case_{i}', status='passed')
+                  for name, count in counts.items() for i in range(count)]
+        runs = []
+
+        def repeat(group, *, timeout, check):
+            runs.append(check)
+            return [row for row in checks if row['id'].startswith(check + '.')]
+
+        with patch('qa.windows_client.run_group', repeat), patch('builtins.print'):
+            check_rounds(checks)
+            self.assertCountEqual(runs, ['unit.test_client_' + name
+                                         for name in ('collection', 'media', 'relay_media', 'recovery')] * 2)
+            with self.assertRaisesRegex(SystemExit, 'inventory for test_client_relay_media'):
+                check_rounds(checks[:-1])
+            with self.assertRaisesRegex(SystemExit, 'round 1 for test_client_relay_media'):
+                check_rounds(checks[:-1] + [dict(checks[-1], status='blocked')])

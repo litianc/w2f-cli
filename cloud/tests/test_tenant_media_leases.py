@@ -72,6 +72,83 @@ class TimedMedia(MediaFixture):
 
 
 class DefaultLease(TimedMedia):
+    def test_manual_renew_preserves_longer_lease_and_never_revives_prior_binding(self):
+        from cloud.app import create_app
+
+        device = self.device()
+        root, owner, app, spec, binding = device
+        self.add(root, "image")
+        self.assertEqual(self.cli(root)["media_pending"], 1)
+        self.advance(600)
+        path = "/bindings/"+binding
+        self.call("POST", path+"/renew", owner, confirmed=True)
+        self.assertEqual(self.lease(binding)["binding"], self.epoch + 86400)
+        self.assertEqual(self.pending_media(root)[0][1], self.base + 1800)
+        self.assertEqual(self.query("SELECT expires FROM access_relay_media WHERE binding_id=%s", binding),
+                         [dict(expires=self.base+1800)])
+        # Restart the API with a shorter policy over the same database.
+        with patch.object(self.faults, "app", create_app(replace(self.store.settings, binding_minutes=2))):
+            self.advance(660)
+            self.call("POST", path+"/renew", owner, confirmed=True)
+            self.assertEqual(self.lease(binding)["binding"], self.base + 600 + 86400)
+            self.call("DELETE", path, owner)
+            self.call("POST", path+"/renew", owner, 409, confirmed=True)
+            new = self.call("POST", "/bindings", owner, **spec)["id"]
+            self.assertNotEqual(new, binding)
+            self.call("POST", path+"/renew", owner, 409, confirmed=True)
+            self.assertEqual(self.lease(new)["binding"], self.epoch + 120)
+        # Restoring the default must not silently renew a short lease.
+        self.advance(779)
+        self.cli(root)
+        self.call("GET", "/bindings/"+new, owner)
+        self.assertEqual(self.lease(new)["binding"], self.base+780)
+        self.advance(780)
+        self.call("POST", "/bindings/"+new+"/renew", owner, 409, confirmed=True)
+        self.assertFalse(self.uploads(app))
+
+    def test_manual_renew_device_cap_and_revocation(self):
+        root, owner, _, spec, binding = self.device()
+        path = "/bindings/"+binding+"/renew"
+        self.query("UPDATE access_devices SET expires_at=clock_timestamp()+interval '10 minutes' WHERE id=%s",
+                   spec["device_id"])
+        self.call("POST", path, owner, confirmed=True)
+        self.assertEqual(self.lease(binding), dict(device=self.base+600, binding=self.base+600))
+        self.call("DELETE", "/devices/"+spec["device_id"], owner)
+        self.call("POST", path, owner, 409, confirmed=True)
+
+    def test_console_pause_denies_upload_preserves_pending_then_resumes_once(self):
+        device = self.device()
+        root, owner, app, spec, binding = device
+        self.add(root, "image")
+        self.assertEqual(self.cli(root)["media_pending"], 1)
+        before = self.pending_media(root)
+        anchor = self.messages(app)[0]["message_id"]
+        self.attach(root, 1, PNG)
+        auth, item = self.identity(device, 0, anchor)
+        path = "/bindings/"+binding
+        self.call("POST", path+"/state", owner, paused=True)
+        self.advance(660)
+        self.binary(auth, item, status=403)
+        check = dict(account_ref=item["account_ref"], bindings=[binding])
+        self.assertEqual(self.call("POST", MEDIA+"/retired", auth, **check)["retired"], [])
+        self.assertFalse(self.cli(root, "pair-status")["bindings"])
+        result = self.cli(root)
+        self.assertEqual((result["media_pending"], result["media_retired"]), (1, 0))
+        self.assertEqual(self.pending_media(root), before)
+        self.assertFalse(self.uploads(app))
+        self.advance(1740)
+        self.call("POST", path+"/state", owner, paused=False)
+        self.assertEqual(self.lease(binding)["binding"], self.base+86400)
+        self.assertEqual(self.cli(root)["media_delivered"], 1)
+        self.assertEqual(self.cli(root)["media_pending"], 0)
+        self.assertEqual(self.binary(auth, item)["state"], "already_delivered")
+        self.assertEqual(self.messages(app)[1]["parent_message_id"], anchor)
+        self.assertEqual(len(self.uploads(app)), 1)
+        self.assertEqual(len(self.messages(app)), 2)
+        self.call("DELETE", path, owner)
+        self.binary(auth, item, status=403)
+        self.assertEqual(self.call("POST", MEDIA+"/retired", auth, **check)["retired"], [binding])
+
     def test_reader_partial_and_transient_target_then_confirmed_removal(self):
         root, owner, app, spec, binding = self.device()
         self.add(root, "image")

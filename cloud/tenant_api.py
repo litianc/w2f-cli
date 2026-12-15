@@ -334,7 +334,7 @@ def create_tenant_app(settings):
 
     @api.get("/session")
     def session(tenant: Current, request: Request):
-        data = {"tenant_id": tenant.id, "app_limit": tenant.app_limit}
+        data = {"tenant_id": tenant.id, "app_limit": tenant.app_limit, "binding_minutes": settings.binding_minutes}
         if token := request.cookies.get(browser.COOKIE):
             data["csrf"] = browser.csrf(token)
         return data

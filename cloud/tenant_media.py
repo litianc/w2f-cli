@@ -49,13 +49,25 @@ def cleanup(db):
     db.execute("DELETE FROM access_relay_media WHERE created_at<=clock_timestamp()-interval '24 hours'")
 
 
-def purge(tenant):
+def purge(tenant, *, application=None):
     """Call in the authenticated tenant teardown transaction before deleting bindings."""
+    if application is not None:
+        return tenant.db.execute("""DELETE FROM access_relay_media m USING access_bindings b
+            WHERE (m.tenant_id,m.binding_id)=(b.tenant_id,b.id)
+              AND b.tenant_id=%s AND b.application_id=%s""", (tenant.id, application)).rowcount
     return tenant.db.execute("DELETE FROM access_relay_media WHERE tenant_id=%s", (tenant.id,)).rowcount
 
 
 def summary(tenant):
-    return tenant.db.execute("""SELECT binding_id,
+    # Never project arbitrary stored strings, even from an older deployment.
+    codes = ["media_oversize", "media_corrupt", "target_unavailable", "authorization_changed",
+             "media_retry", "media_rejected", "media_unknown"]
+    return tenant.db.execute("""WITH recent AS (
+        SELECT binding_id, CASE WHEN error_code=ANY(%s) THEN error_code END AS error_code,
+            CASE WHEN state IN ('waiting','retryable') AND expires<=extract(epoch FROM clock_timestamp())
+                THEN 'expired' ELSE state END AS state
+        FROM access_relay_media WHERE tenant_id=%s AND created_at>clock_timestamp()-interval '24 hours')
+        SELECT binding_id,
         count(*) FILTER (WHERE state='delivered') AS delivered,
         count(*) FILTER (WHERE state IN ('waiting','retryable')) AS pending,
         count(*) FILTER (WHERE state='unknown') AS unknown,
@@ -63,7 +75,7 @@ def summary(tenant):
         max(error_code) AS error_code,
         coalesce(array_agg(DISTINCT error_code ORDER BY error_code)
             FILTER (WHERE error_code IS NOT NULL), '{}'::text[]) AS error_codes
-        FROM access_relay_media WHERE tenant_id=%s GROUP BY binding_id""", (tenant.id,)).fetchall()
+        FROM recent GROUP BY binding_id ORDER BY binding_id""", (codes, tenant.id)).fetchall()
 
 
 def receipt(item, state, message_id=None, delay=0, error=None):

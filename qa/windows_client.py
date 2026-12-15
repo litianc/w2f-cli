@@ -13,7 +13,7 @@ def check_rounds(checks):
     for module, minimum, rounds in (
         ('test_client_startup', 3, 1), ('test_client_device_state', 9, 1),
         ('test_client_device_https', 2, 1), ('test_client_collection', 11, 3),
-        ('test_client_media', 7, 3), ('test_client_recovery', 4, 3),
+        ('test_client_media', 7, 3), ('test_client_relay_media', 4, 3), ('test_client_recovery', 4, 3),
     ):
         prefix = 'unit.' + module
         first = [row for row in checks if row['id'].startswith(prefix + '.')]

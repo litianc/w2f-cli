@@ -148,9 +148,16 @@ class TenantAccessStore(Database):
     def health(self):
         Keyring(self.settings)
         with self.connection() as db:
-            return required(db.execute("""SELECT (SELECT count(*) FROM access_tenants) AS tenants,
+            # E alone also used version 5. Refuse readiness until the console
+            # columns and media table are present together.
+            db.execute("""SELECT d.last_seen_at,b.paused,m.media_slot
+                FROM access_devices d,access_bindings b,access_relay_media m LIMIT 0""")
+            row = db.execute("""SELECT (SELECT count(*) FROM access_tenants) AS tenants,
                 (SELECT count(*) FROM access_sessions WHERE expires_at>clock_timestamp()) AS sessions
-                FROM access_schema WHERE version=5""").fetchone())
+                FROM access_schema WHERE version=5""").fetchone()
+            if not row:
+                raise StoreError("access_schema_version", 503)
+            return row
 
     @staticmethod
     def _issue(db, tenant):
