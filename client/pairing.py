@@ -113,6 +113,17 @@ def exchange(ca, req):
                 raise CollectionError("protocol_mismatch", "服务端中继协议不匹配，请核对端云版本")
             return json.loads(raw)
     except urllib.error.HTTPError as error:
+        if req.full_url.endswith("/health/ready") and error.code == 503:
+            with error:
+                try:
+                    if json.loads(error.read(513)) == {"error": "incompatible_database"}:
+                        raise CollectionError("protocol_mismatch", "云端数据库版本不匹配，已暂停中继") from None
+                except (OSError, http.client.HTTPException, ValueError, RecursionError):
+                    pass
+            raise CollectionError("pairing_unconfirmed", "服务暂不可用，已暂停") from None
+        if req.full_url.endswith("/health/ready") and error.code in (404, 405, 426):
+            error.close()
+            raise CollectionError("protocol_mismatch", "缺少中继就绪探针，请核对端云版本") from None
         if error.code == 401:
             with error:
                 if error.headers.get(HEADER) != PROTOCOL:
@@ -188,6 +199,12 @@ def trusted_ca(root, state):
     return ca
 
 
+def check_ready(ca, endpoint):
+    ready = exchange(ca, urllib.request.Request(endpoint["url"] + "/health/ready"))
+    if ready != dict(status="ok", api=API_PREFIX, protocol=PROTOCOL):
+        raise CollectionError("protocol_mismatch", "服务端中继协议不匹配，请核对端云版本")
+
+
 def synchronize(root, args, *, identities=None):
     path = root / "pairing.json"
     new = not path.exists()
@@ -207,10 +224,7 @@ def synchronize(root, args, *, identities=None):
                     and not re.fullmatch(r"\.w2f-[a-z0-9_]+\.tmp", item.name)):
                 raise device_state.unsafe()
         # Verify the tenant endpoint without sending the ticket or any device secret.
-        ready = exchange(ca, urllib.request.Request(endpoint["url"] + "/health/ready"))
-        if (not isinstance(ready, dict) or ready.get("status") != "ok"
-                or ready.get("api") != API_PREFIX or ready.get("protocol") != PROTOCOL):
-            raise CollectionError("protocol_mismatch", "服务端中继协议不匹配，请核对端云版本")
+        check_ready(ca, endpoint)
         account, _ = context(reader)
         if not (root / endpoint["ca"]).exists():
             atomic_write(root / endpoint["ca"], ca)
@@ -288,6 +302,24 @@ def run(args):
     # A retry after a lost response need not have the original ticket.
     with device_state.locked(root, create=args.command == "pair", before_create=lambda: ticket(args.code_file)):
         try:
+            # Negotiate once per online round before modifying the pairing or sweeping queues.
+            if (root / "pairing.json").exists() and not getattr(args, "cleanup_only", False):
+                state = load(root / "pairing.json")
+                try:
+                    check_ready(trusted_ca(root, state), state)
+                except CollectionError as error:
+                    # An outage must not lose a withdrawal. Never add a source offline,
+                    # and keep all local files untouched on a protocol mismatch.
+                    if error.code == "pairing_unconfirmed" and args.command == "pair-sources":
+                        consent = private_json(args.consent_file)
+                        if (isinstance(consent, list) and len(consent) <= 10
+                                and all(isinstance(g, str) for g in consent)):
+                            requested = {reference(state, "group", g) for g in consent}
+                            kept = [ref for ref in state["sources"] if ref in requested]
+                            if kept != state["sources"]:
+                                state.update(sources=kept, pending_sources=True, bindings=[])
+                                save(root / "pairing.json", state)
+                    raise
             if args.command == "relay":
                 from client.relay import tick
                 return tick(root, args)

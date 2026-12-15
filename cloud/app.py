@@ -18,7 +18,7 @@ import psycopg
 import json
 
 from cloud.media import MediaService, get_max_media_bytes
-from cloud.store import Store, StoreError
+from cloud.store import LEGACY_READY, Store, StoreError
 from w2f_protocol.ingest import MAX_BODY, ProtocolError
 
 
@@ -88,7 +88,8 @@ def check_dependencies(settings: Settings) -> None:
     with psycopg.connect(host=settings.database_host, port=settings.database_port,
                         dbname="w2f", user="w2f", password=settings.database_password,
                         connect_timeout=3, options="-c statement_timeout=3000") as connection:
-        connection.execute("SELECT version FROM w2f_schema WHERE version=1").fetchone()
+        if not connection.execute(LEGACY_READY).fetchone():
+            raise StoreError("incompatible_database", 503)
     # Test the actual writable mount, not just the existence of its directory.
     with tempfile.TemporaryFile(dir=settings.data_dir) as probe:
         probe.write(b"w2f-ready")
@@ -103,6 +104,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="W2F cloud", docs_url=None, redoc_url=None, openapi_url=None)
     basic = HTTPBasic()
     store = Store(settings)
+    store.serving = True
     media_svc = MediaService(store)
 
     def device_token(request: Request):
@@ -204,6 +206,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def ready():
         try:
             check_dependencies(settings)
+        except (StoreError, psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
+            return JSONResponse({"status": "unavailable", "error": "incompatible_database"}, status_code=503)
         except (psycopg.Error, OSError):
             return JSONResponse({"status": "unavailable"}, status_code=503)
         return {"status": "ok"}
