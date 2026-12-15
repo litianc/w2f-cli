@@ -4,8 +4,8 @@ import errno
 import json
 import os
 from pathlib import Path
+import secrets
 import stat
-import tempfile
 
 from client.collector import CollectionError
 
@@ -62,6 +62,9 @@ class _Posix:
 
     def mkdir(self, path):
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def create_file(self, path):
+        return os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
 
     def verify(self, path, info, directory):
         if info.st_uid != os.geteuid() or info.st_mode & 0o077:
@@ -129,10 +132,12 @@ def private_json(path):
 
 def atomic_write(path, data):
     """Only called under the device lock. Flush before replacing in the same directory."""
-    fd, name = tempfile.mkstemp(prefix=".w2f-", suffix=".tmp", dir=path.parent)
+    provider = backend()
+    name = path.parent / f".w2f-{secrets.token_hex(16)}.tmp"
+    fd = provider.create_file(name)
     try:
         with os.fdopen(fd, "wb") as stream:
-            _check(Path(name), backend())
+            _check(name, provider)
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
@@ -144,14 +149,15 @@ def atomic_write(path, data):
             finally:
                 os.close(parent)
     finally:
-        Path(name).unlink(missing_ok=True)
+        name.unlink(missing_ok=True)
 
 
 def database_path(root):
     path = root / "relay.sqlite3"
+    provider = backend()
     if not path.exists():
-        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
-    _check(path, backend())
+        os.close(provider.create_file(path))
+    _check(path, provider)
     return path
 
 

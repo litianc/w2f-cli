@@ -1,5 +1,7 @@
 """Windows device state on local NTFS. Loaded only on a native NT host."""
 from contextlib import contextmanager
+import msvcrt
+import os
 import stat
 
 import pywintypes
@@ -53,6 +55,24 @@ class WindowsState:
         except pywintypes.error as exc:
             if exc.winerror != 183:  # ERROR_ALREADY_EXISTS
                 raise unsafe() from None
+
+    def create_file(self, path):
+        # A Windows token's default owner can be a group. Inheriting the parent
+        # DACL alone does not set the owner to the current user.
+        self.check_path(path)
+        try:
+            handle = win32file.CreateFile(
+                str(path), win32con.GENERIC_READ | win32con.GENERIC_WRITE, win32con.FILE_SHARE_READ,
+                self.attributes, win32con.CREATE_NEW, win32con.FILE_ATTRIBUTE_NORMAL, None)
+        except pywintypes.error:
+            raise unsafe() from None
+        try:
+            fd = msvcrt.open_osfhandle(int(handle), os.O_RDWR | os.O_BINARY | os.O_NOINHERIT)
+        except BaseException:
+            handle.Close()
+            raise
+        handle.Detach()  # The CRT descriptor now owns the handle.
+        return fd
 
     def verify(self, path, info, directory):
         self.check_path(path)
