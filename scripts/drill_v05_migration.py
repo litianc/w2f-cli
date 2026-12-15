@@ -175,12 +175,12 @@ def guards(lab):
         baseline = files(lab.legacy)
         target = lab.snapshot(lab.new)
         calls = len(lab.mock.requests)
-        (lab.root/"paths").write_text("")
+        (lab.home/"paths").write_text("")
         historical = lab.cli("upload", rc=1)["error"]["code"]
         require(historical == "cloud_rejected")
         compatibility = lab.cli("upload", compat=True, rc=1)["error"]["code"]
         require(compatibility == "protocol_mismatch")
-        require((lab.root/"paths").read_text().splitlines() == ["GET /api/v1/session 1", "GET /health/ready 0"])
+        require((lab.home/"paths").read_text().splitlines() == ["GET /api/v1/session 1", "GET /health/ready 0"])
         require(files(lab.legacy) == baseline)
     ticket = lab.root / "ticket"
     write_private(ticket, json.dumps(dict(pairing_id=uid(),code="100123")).encode())
@@ -192,14 +192,14 @@ def guards(lab):
                           "--code-file", ticket, modern=True, state=empty, rc=1)
             require(err["error"]["code"] == "protocol_mismatch" and not files(empty))
             require(lab.cli("relay", modern=True, rc=1)["error"]["code"] == "protocol_mismatch")
-            require((lab.root/"paths").read_text().splitlines() == ["GET /health/ready 0"]*2)
+            require((lab.home/"paths").read_text().splitlines() == ["GET /health/ready 0"]*2)
             require(files(lab.tenant) == queue)
     with connect(lab.new) as db:
         db.execute("UPDATE access_schema SET version=99")
     invalid = lab.snapshot(lab.new)
     with lab.process(lab.new, expected=503):
         require(lab.cli("relay", modern=True, rc=1)["error"]["code"] == "protocol_mismatch")
-        require((lab.root/"paths").read_text().splitlines() == ["GET /health/ready 0"])
+        require((lab.home/"paths").read_text().splitlines() == ["GET /health/ready 0"])
         require(files(lab.tenant) == queue and lab.snapshot(lab.new) == invalid)
     with connect(lab.new) as db:
         db.execute("UPDATE access_schema SET version=5")

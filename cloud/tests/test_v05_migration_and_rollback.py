@@ -60,7 +60,13 @@ class Acceptance(unittest.TestCase):
         return report
 
     def test_sf01_sf02_upgrade(self):
-        row = self.run_group("upgrade")
+        # Exercise Linux-style canonical paths even when /tmp is a symlink.
+        def canonical_cluster(case):
+            root, port = start_cluster(case)
+            return root.resolve(), port
+
+        with patch("scripts.v05_lab.start_cluster", side_effect=canonical_cluster):
+            row = self.run_group("upgrade")
         self.assertEqual(row["imported"], [1, 0])
         self.assertEqual(row["delivered"], 1)
         self.assertEqual(row["aad_rejected"], 2)

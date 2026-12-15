@@ -86,6 +86,9 @@ class Lab(ExitStack):
         require(not any(k.startswith(("PG", "W2F_")) for k in os.environ if k != "W2F_CONSOLE_E2E"),
                 "unsafe_environment")
         self.root, port = start_cluster(self)
+        # Both service versions reject a data directory equal to HOME.
+        self.home = self.root / "home"
+        self.home.mkdir(mode=0o700)
         self.mock = FeishuMockServer().start()
         self.callback(self.mock.stop)
         self.logs = []
@@ -107,8 +110,8 @@ class Lab(ExitStack):
         self.command(self.history, "-c", "from cloud.app import Settings; from cloud.store import Store; "
                      "Store(Settings.from_env()).migrate()", settings=self.old)
         self.store = Store(self.old)
-        certificate_files(self.root, "127.0.0.1")
-        self.ca = self.root / "pki/ca.crt"
+        certificate_files(self.home, "127.0.0.1")
+        self.ca = self.home / "pki/ca.crt"
         self.listener = self.enter_context(socket.socket())
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen()
@@ -139,7 +142,7 @@ class Lab(ExitStack):
                         str(root), port, master_key_file=path, feishu_base_url=self.mock.base_url)
 
     def env(self, settings=None):
-        env = dict(HOME=str(self.root), TMPDIR=str(self.root), PATH=os.defpath, PYTHONUTF8="1")
+        env = dict(HOME=str(self.home), TMPDIR=str(self.root), PATH=os.defpath, PYTHONUTF8="1")
         if settings:
             path = settings.data_dir
             env.update(W2F_CLOUD_ENVIRONMENT=settings.environment, W2F_CLOUD_DATA_DIR=str(path),
@@ -179,13 +182,13 @@ class Lab(ExitStack):
             try:
                 if sender:
                     deadline = time.monotonic() + 10
-                    while not (self.root / "heartbeat").exists():
+                    while not (self.home / "heartbeat").exists():
                         require(proc.poll() is None and time.monotonic() < deadline, "sender_unavailable")
                         time.sleep(.05)
                 else:
                     ready = self.http.get("/health/ready")
                     require(ready.status_code == (404 if mode == "missing" else expected), "not_ready")
-                    (self.root / "paths").write_text("")
+                    (self.home / "paths").write_text("")
                 yield
             finally:
                 if proc.poll() is None:
