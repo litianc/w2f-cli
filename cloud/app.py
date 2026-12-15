@@ -1,7 +1,7 @@
 """Cloud deployment entry point; never imports the single-machine runtime."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import html
 import os
 from pathlib import Path
@@ -34,16 +34,27 @@ class Settings:
     release: str
     data_dir: Path
     admin_user: str
-    admin_password: str
-    database_password: str
+    admin_password: str = field(repr=False)
+    database_password: str = field(repr=False)
     database_host: str = "db"
     database_port: int = 5432
+    master_key_file: Path | None = None
+    feishu_base_url: str = "https://open.feishu.cn"
+
+    @property
+    def tenant_mode(self):
+        return self.environment in {"v050-selfhost", "v050-ci"}
 
     @classmethod
     def from_env(cls, role="api") -> "Settings":
         environment = os.environ["W2F_CLOUD_ENVIRONMENT"]
-        if environment not in {"v040-local", "v040-ci", "v040-prototype"}:
-            raise ValueError("An explicit v0.4.0 environment is required")
+        tenant = environment in {"v050-selfhost", "v050-ci"}
+        if tenant and role != "api":
+            raise ValueError("Legacy processes are disabled in tenant mode")
+        if tenant and not os.environ.get("W2F_MASTER_KEY_FILE"):
+            raise ValueError("A separate tenant master key file is required")
+        if not tenant and environment not in {"v040-local", "v040-ci", "v040-prototype"}:
+            raise ValueError("An explicit cloud environment is required")
         data_dir = Path(os.environ["W2F_CLOUD_DATA_DIR"])
         if not data_dir.is_absolute() or data_dir.resolve() in {Path.home(), Path("/")}:
             raise ValueError("A dedicated data directory is required")
@@ -57,7 +68,9 @@ class Settings:
         return cls(environment, os.environ.get("W2F_RELEASE", "local"), data_dir,
                    os.environ.get("W2F_ADMIN_USER", "admin"), *passwords,
                    os.environ.get("W2F_DATABASE_HOST", "db"),
-                   int(os.environ.get("W2F_DATABASE_PORT", "5432")))
+                   int(os.environ.get("W2F_DATABASE_PORT", "5432")),
+                   Path(os.environ["W2F_MASTER_KEY_FILE"]) if tenant else None,
+                   os.environ.get("W2F_FEISHU_BASE_URL", "https://open.feishu.cn"))
 
 
 def check_dependencies(settings: Settings) -> None:
@@ -73,6 +86,9 @@ def check_dependencies(settings: Settings) -> None:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
+    if settings.tenant_mode:
+        from cloud.tenant_api import create_tenant_app
+        return create_tenant_app(settings)
     app = FastAPI(title="W2F cloud", docs_url=None, redoc_url=None, openapi_url=None)
     basic = HTTPBasic()
     store = Store(settings)

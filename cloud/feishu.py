@@ -132,11 +132,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 class Feishu:
     def __init__(self, environment, credentials_file, base_url='https://open.feishu.cn', clock=time.time, credentials_provider=None):
         loopback = _LOOPBACK_MOCK_RE.fullmatch(base_url)
-        allowed_loopback = (environment == 'v040-ci' and loopback is not None
+        allowed_loopback = (environment in {'v040-ci', 'v050-ci'} and loopback is not None
                             and 1024 <= int(loopback.group(1)) <= 65535)
         if base_url != 'https://open.feishu.cn' and not (environment == 'v040-ci' and base_url == 'http://feishu-mock:8080') and not allowed_loopback:
             raise ValueError('Only official Feishu or the isolated CI fixture is supported')
-        self.credentials_file = Path(credentials_file)
+        if environment == 'v050-ci' and not allowed_loopback:
+            raise ValueError('Tenant CI requires an isolated loopback fixture')
+        tenant_mode = environment in {'v050-selfhost', 'v050-ci'}
+        self.credentials_file = None if tenant_mode or credentials_file is None else Path(credentials_file)
         self.base_url, self.clock = base_url, clock
         self.mock = base_url.startswith('http:')
         self.cache = {}
@@ -148,6 +151,8 @@ class Feishu:
         try:
             entry = self.credentials_provider(app_id,user_id) if self.credentials_provider else None
             if entry is None:
+                if self.credentials_file is None:
+                    raise ValueError()
                 entries = json.loads(self.credentials_file.read_text(encoding='utf-8'))
                 entry = entries[app_id]
             secret = entry['app_secret']
@@ -158,7 +163,8 @@ class Feishu:
         except (OSError,ValueError,KeyError,TypeError):
             raise DeliveryError('app_credentials_unavailable','failed') from None
         # Credential ownership is revalidated even on cache hits; no cross-user token reuse.
-        cached = self.cache.get((app_id,secret))
+        cache_key = (str(user_id), app_id, secret)
+        cached = self.cache.get(cache_key)
         if cached and self.clock() < cached[1]:
             return cached[0]
         status, body, headers = self._request('/open-apis/auth/v3/tenant_access_token/internal',
@@ -168,7 +174,7 @@ class Feishu:
         token, expire = body.get('tenant_access_token'), body.get('expire')
         if not isinstance(token,str) or not token or type(expire) is not int or expire <= 0:
             raise DeliveryError('invalid_auth_response')
-        self.cache[(app_id,secret)] = (token,self.clock()+max(0,expire-60))
+        self.cache[cache_key] = (token,self.clock()+max(0,expire-60))
         return token
 
     def probe(self, token):

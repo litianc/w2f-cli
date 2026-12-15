@@ -1,0 +1,91 @@
+"""Five receipt-based checks. Never return platform bodies, identifiers or exception text."""
+import base64
+import json
+import re
+import uuid
+
+from cloud.feishu import DeliveryError, Feishu, PERMISSION_CODES
+
+
+class ProbeTransport(Feishu):
+    def _request(self, path, *args, **kwargs):
+        # Preserve explicit permission errors even for legacy methods which
+        # normally collapse them to an ambiguous send or authentication error.
+        status, body, headers = super()._request(path, *args, **kwargs)
+        if type(body.get("code")) is int and body["code"] in PERMISSION_CODES:
+            raise DeliveryError("permission_denied", "failed")
+        if path.endswith("/internal") and body.get("code") == 0:
+            token = body.get("tenant_access_token")
+            if not isinstance(token, str) or not re.fullmatch(r"[!-~]{1,4096}", token):
+                raise DeliveryError("invalid_auth_response")
+        if "/members?" in path and body.get("code") == 0:
+            data = body.get("data")
+            if not isinstance(data, dict) or not all(
+                isinstance(data.get(k), list) for k in ("invalid_id_list", "not_existed_id_list")
+            ) or data.get("pending_approval_id_list"):
+                raise DeliveryError("membership_unconfirmed", "unknown")
+        return status, body, headers
+
+
+def attempt(checks, name, operation):
+    try:
+        result = operation()
+        checks[name] = "verified" if result else "unconfirmed"
+        return result
+    except DeliveryError as error:
+        if error.code == "permission_denied":
+            checks[name] = "permission_denied"
+        else:
+            checks[name] = {"failed": "rejected", "unknown": "unconfirmed"}.get(error.outcome, "unavailable")
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OSError):
+        checks[name] = "unavailable"
+    return None
+
+
+def preflight(settings, owner, app_id, secret, email, confirm_side_effects):
+    checks = dict(token="not_checked", create_chat="not_checked", add_member="not_checked",
+                  message_and_resource="not_checked", lookup_id="not_checked")
+
+    def credential(requested_app, user_id):
+        if user_id != owner or requested_app != app_id:
+            raise DeliveryError("credential_unavailable", "failed")
+        return dict(user_id=owner, app_secret=secret)
+
+    # A new transport for each check forces fresh authentication. No token
+    # cache survives a request, a credential rotation, or a tenant boundary.
+    transport = ProbeTransport(settings.environment, None, settings.feishu_base_url,
+                               credentials_provider=credential)
+    token = attempt(checks, "token", lambda: transport.token(app_id, owner))
+    if not token:
+        return checks
+
+    def lookup():
+        result = transport.directory_search(token, email=email)
+        if result["permission_denied"]:
+            raise DeliveryError("permission_denied", "failed")
+        if len(result["candidates"]) == 1:
+            return result["candidates"][0]["open_id"]
+
+    member = attempt(checks, "lookup_id", lookup) if email else None
+    if not confirm_side_effects:
+        for name in ("create_chat", "add_member", "message_and_resource"):
+            checks[name] = "requires_side_effects"
+        return checks
+
+    chat = attempt(checks, "create_chat", lambda: transport.create_chat(token, "W2F permission test"))
+    if not chat:
+        return checks
+    if member:
+        attempt(checks, "add_member", lambda: transport.add_chat_members(token, chat["chat_id"], [member])["ok"])
+
+    def message_and_resource():
+        # Only fixed synthetic data, only to the group just created by this app.
+        pixel = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        transport.upload_image(token, pixel)
+        transport.upload_file(token, b"W2F permission test", "probe.txt")
+        return transport.send(dict(receive_id=chat["chat_id"], msg_type="text",
+                                   content=json.dumps({"text": "W2F permission test"}),
+                                   uuid=str(uuid.uuid4())), token)
+
+    attempt(checks, "message_and_resource", message_and_resource)
+    return checks

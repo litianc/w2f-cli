@@ -44,7 +44,7 @@ class StoreError(Exception):
         self.code, self.status, self.details = code, status, details
 
 
-class Store:
+class Database:
     def __init__(self, settings):
         self.settings = settings
 
@@ -59,8 +59,17 @@ class Store:
             yield db
         # psycopg commits here; callers must not return a receipt before this exits.
 
+
+class Store(Database):
+    def __init__(self, settings):
+        if settings.tenant_mode:
+            raise StoreError('legacy_access_disabled', 403)
+        super().__init__(settings)
+
     def migrate(self):
         with self.connection(write=True) as db:
+            if db.execute("SELECT to_regclass('public.access_schema') AS name").fetchone()['name']:
+                raise StoreError('incompatible_database', 503)
             exists = db.execute("SELECT to_regclass('public.w2f_schema') AS name").fetchone()['name']
             if exists:
                 versions = [r['version'] for r in db.execute('SELECT version FROM w2f_schema ORDER BY version')]
