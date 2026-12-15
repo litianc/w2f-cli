@@ -17,7 +17,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 35 || 25 }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 40 || 25 }}
     env:
       PLAYWRIGHT_SKIP_BROWSER_GC: '1'
     steps:
@@ -25,6 +25,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0  # Pinned M1 source is exercised against the migrated database.
+      - name: Verify the historical source for the v0.5 migration drill
+        run: GIT_NO_LAZY_FETCH=1 git cat-file -e '9a8b6b6f58eaa976d869f388b692ff5e7ab7372a^{commit}'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
