@@ -451,10 +451,36 @@ class Relay(RelayFixture):
         self.faults.offline = False
         start = len(self.wire.paths)
         self.cli(root)
-        self.assertEqual(self.wire.paths[start:], [ROOT+"/device/sources"])
+        self.assertEqual(self.wire.paths[start:], ["/health/ready", ROOT+"/device/sources"])
         self.assertEqual(self.pending(root), 1)
         self.assertFalse(self.messages(app))
         self.assertFalse(self.mark.encode() in (root/"state/relay.sqlite3").read_bytes())
+
+    def test_offline_probe_preserves_local_deselection(self):
+        from client.pairing import load
+        root, owner, _, _, _ = self.setup_device()
+        allow = root/"allow"
+        allow.write_text("[]")
+        allow.chmod(0o600)
+        initial = self.wire.app
+
+        async def unreachable(scope, receive, send):
+            if scope.get("path") == "/health/ready":
+                await send(dict(type="http.response.start", status=503, headers=[]))
+                return await send(dict(type="http.response.body", body=b""))
+            return await initial(scope, receive, send)
+
+        self.wire.app = unreachable
+        try:
+            self.cli(root, "pair-sources", "--consent-file", allow, fail=True)
+        finally:
+            self.wire.app = initial
+        state = load(root/"state/pairing.json")
+        self.assertTrue(state["pending_sources"])
+        self.assertEqual(state["sources"], [])
+        self.assertEqual(state["bindings"], [])
+        self.cli(root)
+        self.assertFalse(self.call("GET", "/bindings", owner)[0]["enabled"])
 
     def test_offline_deselect_then_reselect_requires_new_binding(self):
         root, owner, _, _, _ = self.setup_device()

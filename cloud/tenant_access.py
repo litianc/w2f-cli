@@ -72,31 +72,36 @@ class TenantAccessStore(Database):
 
     def migrate(self):
         with self.connection(write=True) as db:
-            if db.execute("SELECT to_regclass('public.w2f_schema') AS name").fetchone()["name"]:
-                raise StoreError("incompatible_database", 503)
-            if not db.execute("SELECT to_regclass('public.access_schema') AS name").fetchone()["name"]:
-                db.execute(SCHEMA)
-            versions = db.execute("SELECT version FROM access_schema").fetchall()
-            if versions == [{"version": 1}]:
-                from cloud.tenant_pairing import MIGRATION
-                db.execute(MIGRATION)
-                versions = [{"version": 2}]
-            if versions == [{"version": 2}]:
-                from cloud.tenant_relay import MIGRATION
-                db.execute(MIGRATION)
-                versions = [{"version": 3}]
-            if versions == [{"version": 3}]:
-                from cloud.tenant_schedule import MIGRATION
-                db.execute(MIGRATION)
-                versions = [{"version": 4}]
-            if versions == [{"version": 4}]:
-                from cloud.tenant_media import MIGRATION
-                db.execute(MIGRATION)
-            elif versions != [{"version": 5}]:
-                raise StoreError("access_schema_version", 503)
-            # Independent additive console fields on the D schema.
-            db.execute("ALTER TABLE access_devices ADD COLUMN IF NOT EXISTS last_seen_at timestamptz")
-            db.execute("ALTER TABLE access_bindings ADD COLUMN IF NOT EXISTS paused boolean NOT NULL DEFAULT false")
+            self.migrate_in(db)
+
+    @staticmethod
+    def migrate_in(db):
+        """Allow an offline import to commit schema and configuration atomically."""
+        if db.execute("SELECT to_regclass('public.w2f_schema') AS name").fetchone()["name"]:
+            raise StoreError("incompatible_database", 503)
+        if not db.execute("SELECT to_regclass('public.access_schema') AS name").fetchone()["name"]:
+            db.execute(SCHEMA)
+        versions = db.execute("SELECT version FROM access_schema").fetchall()
+        if versions == [{"version": 1}]:
+            from cloud.tenant_pairing import MIGRATION
+            db.execute(MIGRATION)
+            versions = [{"version": 2}]
+        if versions == [{"version": 2}]:
+            from cloud.tenant_relay import MIGRATION
+            db.execute(MIGRATION)
+            versions = [{"version": 3}]
+        if versions == [{"version": 3}]:
+            from cloud.tenant_schedule import MIGRATION
+            db.execute(MIGRATION)
+            versions = [{"version": 4}]
+        if versions == [{"version": 4}]:
+            from cloud.tenant_media import MIGRATION
+            db.execute(MIGRATION)
+        elif versions != [{"version": 5}]:
+            raise StoreError("access_schema_version", 503)
+        # Independent additive console fields on the D schema.
+        db.execute("ALTER TABLE access_devices ADD COLUMN IF NOT EXISTS last_seen_at timestamptz")
+        db.execute("ALTER TABLE access_bindings ADD COLUMN IF NOT EXISTS paused boolean NOT NULL DEFAULT false")
 
     def rewrap(self):
         ring = Keyring(self.settings)

@@ -15,7 +15,7 @@ def decode(value):
 
 
 class Keyring:
-    def __init__(self, settings):
+    def __init__(self, settings, *, excluded=()):
         try:
             path = settings.master_key_file
             if not path or not path.is_absolute():
@@ -27,7 +27,9 @@ class Keyring:
                 if not re.fullmatch(r"v[1-9][0-9]{0,8}", version):
                     raise ValueError()
                 raw = decode(value)
-                if len(raw) != 32 or value in (settings.admin_password, settings.database_password):
+                # Reject obvious repeated-byte fixtures and reused deployment secrets.
+                if (len(raw) != 32 or (excluded and (len(set(raw)) < 12 or raw[:16] == raw[16:]))
+                        or value in (settings.admin_password, settings.database_password, *excluded)):
                     raise ValueError()
                 self.keys[version] = AESGCM(raw)
             if self.active not in self.keys:

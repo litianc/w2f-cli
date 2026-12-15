@@ -170,6 +170,7 @@ def device_token(request: Request):
 
 def create_tenant_app(settings):
     store = TenantAccessStore(settings)
+    store.serving = True
     admission = tenant_schedule.Admission()
     attempts = browser.Attempts()
     # Validate CI/production destination before accepting any credentials.
@@ -183,7 +184,7 @@ def create_tenant_app(settings):
             while not stop.is_set():
                 try:
                     await asyncio.to_thread(tenant_relay.cleanup, store)
-                except psycopg.Error:
+                except (psycopg.Error, StoreError):
                     # Never log connection details. Retry on the next interval.
                     pass
                 try:

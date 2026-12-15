@@ -44,7 +44,19 @@ class StoreError(Exception):
         self.code, self.status, self.details = code, status, details
 
 
+LEGACY_READY = """SELECT 1 FROM w2f_schema WHERE version=1
+    AND (SELECT count(*) FROM w2f_schema)=1 AND to_regclass('public.access_schema') IS NULL
+    AND (SELECT array_agg(version) FROM w2f_delivery_schema)=ARRAY[2]"""
+TENANT_READY = """SELECT 1 FROM access_schema WHERE version=5
+    AND (SELECT count(*) FROM access_schema)=1 AND to_regclass('public.w2f_schema') IS NULL
+    AND NOT EXISTS (SELECT d.last_seen_at,b.paused,m.media_slot
+                    FROM access_devices d,access_bindings b,access_relay_media m LIMIT 0)"""
+
+
 class Database:
+    # HTTP stores cannot bootstrap or mutate a foreign or partially upgraded schema.
+    serving = False
+
     def __init__(self, settings):
         self.settings = settings
 
@@ -54,6 +66,14 @@ class Database:
         with psycopg.connect(host=s.database_host, port=s.database_port, dbname='w2f', user='w2f',
                 password=s.database_password, connect_timeout=3, row_factory=dict_row,
                 options='-c statement_timeout=15000 -c lock_timeout=10000') as db:
+            if self.serving:
+                db.autocommit = True
+                try:
+                    if not db.execute(TENANT_READY if s.tenant_mode else LEGACY_READY).fetchone():
+                        raise StoreError("incompatible_database", 503)
+                except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
+                    raise StoreError("incompatible_database", 503) from None
+                db.autocommit = False
             if write:
                 db.execute('SELECT pg_advisory_xact_lock(%s)', (LOCK,))
             yield db

@@ -105,22 +105,30 @@ class Uploader:
                 NoRedirect(),
                 urllib.request.HTTPSHandler(context=context),
             )
-            req_headers = {'Authorization': 'Bearer ' + config['credentials']['token']}
+            probe = path == '/health/ready'
+            req_headers = {} if probe else {'Authorization': 'Bearer ' + config['credentials']['token']}
             if headers:
                 req_headers.update(headers)
             request = urllib.request.Request(config['url'] + path, data=data, headers=req_headers, method=method)
             with opener.open(request, timeout=timeout) as response:
+                if response.headers.get('X-W2F-Relay') is not None:
+                    raise CollectionError('protocol_mismatch', '端云版本不匹配，请核对存档服务')
                 raw = response.read(MAX_BODY + 1)
             if len(raw) > MAX_BODY:
                 raise ValueError()
             return json.loads(raw)
         except urllib.error.HTTPError as exc:
+            if exc.headers.get('X-W2F-Relay') is not None or (probe and exc.code in (404, 405, 426)):
+                exc.close()
+                raise CollectionError('protocol_mismatch', '端云版本不匹配，请核对存档服务') from None
             code = 'cloud_retryable' if exc.code in {408, 425, 429} or exc.code >= 500 else 'cloud_rejected'
             # No remote error text, URL or credentials enter local reports.
             with exc:
                 raw = exc.read(4096)
             try:
                 remote = json.loads(raw).get('error')
+                if probe and remote == 'incompatible_database':
+                    raise CollectionError('protocol_mismatch', '云端数据库版本不匹配，已暂停上传') from None
                 if remote in _KNOWN_REMOTE_ERRORS:
                     code = remote
             except (ValueError, AttributeError):
@@ -157,7 +165,12 @@ class Uploader:
         if required:
             raise CollectionError('recovery_required', '云端恢复代次变化；保留全部本地副本，等待管理员核对')
 
+    def check_ready(self, config):
+        if self._request(config, '/health/ready') != {'status': 'ok'}:
+            raise CollectionError('protocol_mismatch', '端云版本不匹配，请核对存档服务')
+
     def _session(self, config):
+        self.check_ready(config)
         session = self._request(config, '/api/v1/session')
         expected = {k: v for k, v in config['credentials'].items() if k != 'token'}
         if not isinstance(session, dict) or any(session.get(k) != v for k, v in expected.items()):
