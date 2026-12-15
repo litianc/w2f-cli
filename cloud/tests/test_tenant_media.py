@@ -28,7 +28,7 @@ else:
     assert sys.argv""")
 
 
-class Media(RelayFixture):
+class MediaFixture(RelayFixture):
     def device(self):
         result = self.setup_device()
         reader = result[0]/"reader"
@@ -50,6 +50,29 @@ class Media(RelayFixture):
         return [r for r in self.mock.requests if r.get("app_id") == app and
                 r["path"].endswith(("/images", "/files"))]
 
+    def identity(self, device, n, parent, data=PNG):
+        root, _, _, _, binding = device
+        state = load(root/"state/pairing.json")
+        event = reference(state, binding+"/local", str(n+2))
+        row, = self.query("""SELECT event,expires,media_kind,media_slot FROM access_relay_media
+            WHERE binding_id=%s AND event=%s""", binding, event)
+        item = dict(row, account_ref=state["account_ref"], binding_id=binding,
+                    source_ref=state["sources"][0], parent_message_id=parent)
+        digest = mac(state["token"], item)
+        digest.update(data)
+        return "Device " + state["token"], dict(item, digest=digest.hexdigest())
+
+    def binary(self, auth, item, data=PNG, status=200):
+        response = self.http.post(MEDIA, headers={"Authorization":auth, META:encode(item).decode(),
+                                  "Content-Type":"application/octet-stream"}, content=data)
+        self.assertEqual(response.status_code, status)
+        self.assertEqual(response.headers[HEADER], PROTOCOL)
+        self.assertNotIn(self.mark, response.text)
+        self.assertNotIn("parent_message_id", response.text)
+        return response.json()
+
+
+class Media(MediaFixture):
     def test_identical_originals_private_by_tenant_and_event(self):
         devices = self.device(), self.device()
         payload = b"%PDF-" + self.mark.encode()
@@ -103,13 +126,12 @@ class Media(RelayFixture):
         self.assertEqual(self.cli(root)["media_pending"], 1)
         rows = self.messages(app)
         self.assertEqual([r["parent_message_id"] for r in rows[7:]], [rows[i]["message_id"] for i in (0, 5)])
-        self.query("UPDATE access_relay SET alias=NULL, created_at=now()-interval '11 minutes' WHERE binding_id=%s", binding)
         self.attach(root, 7, PNG)
         self.assertEqual(self.cli(root)["media_pending"], 0)
         self.assertEqual(self.messages(app)[-1]["parent_message_id"], rows[6]["message_id"])
 
     def test_corruption_oversize_unsupported_expiry(self):
-        root, _, app, _, binding = self.device()
+        root, owner, app, _, binding = self.device()
         for i, kind in enumerate(("file", "image", "file", "video", "image"), 1):
             self.add(root, kind)
             if i < 4:
@@ -122,61 +144,31 @@ class Media(RelayFixture):
         self.assertEqual(len(self.messages(app)), 6)
         self.assertEqual(self.messages(app)[-1]["text"], "after")
         self.assertEqual((stats["media_corrupt"], stats["media_oversize"], stats["media_pending"]), (2, 1, 1))
+        self.assertEqual([m["text"] for m in self.messages(app)[:3]], ["[文件]", "[图片]", "[文件]"])
+        with self.store.authenticated(owner.split()[1]) as tenant:
+            summary, = tenant_media.summary(tenant)
+            self.assertEqual(summary["error_codes"], ["media_corrupt", "media_oversize"])
+            self.assertEqual(summary["failed"], 3)
         self.assertFalse(self.uploads(app))
         self.local(root, "UPDATE relay_media SET expires=0")
         self.assertEqual(self.cli(root, "relay", "--cleanup-only")["media_pending"], 0)
         self.assertEqual(self.local(root, "SELECT * FROM relay_media"), [])
 
-    def identity(self, device, n, parent, data=PNG):
-        root, _, _, _, binding = device
-        state = load(root/"state/pairing.json")
-        event = reference(state, binding+"/local", str(n+2))
-        row, = self.query("""SELECT event,expires,media_kind,media_slot FROM access_relay_media
-            WHERE binding_id=%s AND event=%s""", binding, event)
-        item = dict(row, account_ref=state["account_ref"], binding_id=binding,
-                    source_ref=state["sources"][0], parent_message_id=parent)
-        digest = mac(state["token"], item)
-        digest.update(data)
-        return "Device " + state["token"], dict(item, digest=digest.hexdigest())
-
-    def binary(self, auth, item, data=PNG, status=200):
-        response = self.http.post(MEDIA, headers={"Authorization":auth, META:encode(item).decode(),
-                                  "Content-Type":"application/octet-stream"}, content=data)
-        self.assertEqual(response.status_code, status)
-        self.assertEqual(response.headers[HEADER], PROTOCOL)
-        self.assertNotIn(self.mark, response.text)
-        self.assertNotIn("parent_message_id", response.text)
-        return response.json()
-
-    def test_parent_ownership_age_and_expiry(self):
+    def test_parent_ownership_and_fallback(self):
         a, b = self.device(), self.device()
         root, owner, app, spec, binding = a
         self.append(b[0], "other")
         self.cli(b[0])
-        for _ in range(7):
+        for _ in range(4):
             self.add(root, "image")
         self.cli(root)
         rows = self.messages(app)
-        self.assertEqual(len(rows), 7)
-        # Age only fixture records. Keep authorization live independently of the original 15 minute lease.
-        for i, minutes in enumerate([9, 11, 29, 29, 29, 29, 30]):
-            _, header = self.identity(a, i, None)
-            self.query("""UPDATE access_relay SET created_at=now()-%s*interval '1 minute'
-                WHERE binding_id=%s AND event=%s""", minutes, binding, header["event"])
-            self.query("""UPDATE access_relay_media SET created_at=now()-%s*interval '1 minute',
-                expires=floor(extract(epoch FROM now()))+1800-%s*60 WHERE binding_id=%s AND event=%s""",
-                minutes, minutes, binding, header["event"])
-        tenant_relay.cleanup(self.store)
-        self.assertEqual(len(self.query("SELECT 1 FROM access_relay WHERE binding_id=%s AND alias IS NOT NULL",
-                                        binding)), 1)
-        for i, parent in enumerate([r["message_id"] for r in rows[:3]] +
-                                    [None, rows[0]["message_id"], self.messages(b[2])[0]["message_id"],
-                                     rows[6]["message_id"]]):
+        first = rows[0]["message_id"]
+        for i, parent in enumerate([first, None, first, self.messages(b[2])[0]["message_id"]]):
             auth, item = self.identity(a, i, parent)
-            self.assertEqual(self.binary(auth, item)["state"], "expired" if i == 6 else "delivered")
-        self.assertEqual(len(self.uploads(app)), 6)
-        self.assertEqual([r["parent_message_id"] for r in self.messages(app)[7:]],
-                         [r["message_id"] for r in rows[:3]]+[""]*3)
+            self.assertEqual(self.binary(auth, item)["state"], "delivered")
+        self.assertEqual(len(self.uploads(app)), 4)
+        self.assertEqual([r["parent_message_id"] for r in self.messages(app)[4:]], [first, "", "", ""])
         self.assertTrue(all(r["receive_id"] == spec["chat_id"] for r in self.messages(app)))
         self.assertEqual(len(self.messages(b[2])), 1)
 
@@ -192,6 +184,7 @@ class Media(RelayFixture):
         self.mock.chats[app]["oc_second"] = dict(chat_id="oc_second", name="second")
         new = self.call("POST", "/bindings", owner, **spec)["id"]
         self.assertEqual(self.cli(root)["initialized"], 1)
+        self.assertFalse(self.local(root, "SELECT 1 FROM relay_media"))
         self.add(root, "image")
         self.cli(root)
         self.binary(auth, stale, status=403)

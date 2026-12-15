@@ -76,6 +76,10 @@ class DeviceStatus(Body):
     account_ref: Reference
 
 
+class MediaLeases(DeviceStatus):
+    bindings: list[Identifier] = Field(min_length=1, max_length=128)
+
+
 class RelayBinding(DeviceStatus):
     binding_id: Identifier
     source_ref: Reference
@@ -334,6 +338,10 @@ def create_tenant_app(settings):
     @api.post("/device/relay")
     async def relay_submit(body: Submit, token=Depends(device_token)):
         return await tenant_relay.process(store, admission, token, body.model_dump(mode="json", exclude_unset=True))
+
+    @api.post("/device/relay/media/retired")
+    async def media_retired(body: MediaLeases, token=Depends(device_token)):
+        return await admission.read(pairing.retired, store, token, body.account_ref, body.bindings)
 
     @api.post("/device/relay/media/status")
     async def media_status(body: Media, token=Depends(device_token)):

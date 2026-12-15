@@ -40,6 +40,11 @@ class Settings:
     database_port: int = 5432
     master_key_file: Path | None = None
     feishu_base_url: str = "https://open.feishu.cn"
+    binding_minutes: int = 24 * 60
+
+    def __post_init__(self):
+        if type(self.binding_minutes) is not int or not 1 <= self.binding_minutes <= 24 * 60:
+            raise ValueError("W2F_BINDING_MINUTES must be an integer from 1 to 1440")
 
     @property
     def tenant_mode(self):
@@ -65,12 +70,18 @@ class Settings:
             raise ValueError("Dedicated passwords must contain at least 24 characters")
         if role == "sender":
             passwords.insert(0, "")
+        options = {}
+        if tenant and "W2F_BINDING_MINUTES" in os.environ:
+            minutes = os.environ["W2F_BINDING_MINUTES"]
+            if not minutes.isascii() or not minutes.isdigit() or len(minutes) > 4:
+                raise ValueError("Invalid W2F_BINDING_MINUTES")
+            options["binding_minutes"] = int(minutes)
         return cls(environment, os.environ.get("W2F_RELEASE", "local"), data_dir,
                    os.environ.get("W2F_ADMIN_USER", "admin"), *passwords,
                    os.environ.get("W2F_DATABASE_HOST", "db"),
                    int(os.environ.get("W2F_DATABASE_PORT", "5432")),
                    Path(os.environ["W2F_MASTER_KEY_FILE"]) if tenant else None,
-                   os.environ.get("W2F_FEISHU_BASE_URL", "https://open.feishu.cn"))
+                   os.environ.get("W2F_FEISHU_BASE_URL", "https://open.feishu.cn"), **options)
 
 
 def check_dependencies(settings: Settings) -> None:

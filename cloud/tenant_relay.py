@@ -175,7 +175,8 @@ def execute(store, scope, token, item, text):
                 return defer(item, error.retry_after)
             verified = None
         if not verified:
-            db.execute("UPDATE access_bindings SET enabled=false WHERE tenant_id=%s AND id=%s", key[:2])
+            db.execute("""UPDATE access_bindings SET enabled=false,expires_at=least(expires_at,clock_timestamp())
+                WHERE tenant_id=%s AND id=%s""", key[:2])
             if text is not None:
                 db.execute("""UPDATE access_relay SET state='failed',retry_at=NULL
                     WHERE tenant_id=%s AND binding_id=%s AND event=%s AND part=%s""", key)

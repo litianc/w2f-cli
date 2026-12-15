@@ -69,6 +69,10 @@ class Wire:
 
 class HTTPSFixture(unittest.TestCase):
     @classmethod
+    def configure(cls, settings):
+        return settings
+
+    @classmethod
     def setUpClass(cls):
         cls.root, port = start_cluster(cls)
         cls.mock = FeishuMockServer().start()
@@ -77,6 +81,7 @@ class HTTPSFixture(unittest.TestCase):
         keys.write_text(json.dumps(dict(active="v1", keys=dict(v1=key()))))
         settings = Settings("v050-ci", "fixture", cls.root, *ADMIN, "synthetic-database-password",
                             str(cls.root), port, master_key_file=keys, feishu_base_url=cls.mock.base_url)
+        settings = cls.configure(settings)
         cls.store = TenantAccessStore(settings)
         cls.store.migrate()
         cls.store.migrate()

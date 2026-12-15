@@ -273,6 +273,12 @@ class TenantAccess(unittest.TestCase):
 
     def test_file_fallback_and_config(self):
         with patch.dict(os.environ, self.environment(), clear=True):
+            self.assertEqual(Settings.from_env().binding_minutes, 1440)
+            for value in ("0", "-1", "1441", "60.0", " 15", "none"):
+                with patch.dict(os.environ, W2F_BINDING_MINUTES=value), self.assertRaises(ValueError):
+                    Settings.from_env()
+            with patch.dict(os.environ, W2F_BINDING_MINUTES="15"):
+                self.assertEqual(Settings.from_env().binding_minutes, 15)
             with TestClient(create_app()) as client:
                 self.assertEqual(client.get("/health/ready").status_code, 200)
             os.environ.pop("W2F_MASTER_KEY_FILE")

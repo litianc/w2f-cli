@@ -222,6 +222,38 @@ def connect(path):
     return db
 
 
+def reconcile_media(root, state, *, recheck_all=False):
+    """Under the device lock, remove only jobs the authority has retired."""
+    with closing(connect(device_state.database_path(root))) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='relay_media'").fetchone():
+            return 0
+        if state is None:  # Confirmed whole-device revocation
+            with db:
+                return db.execute("DELETE FROM relay_media").rowcount
+        active = set() if recheck_all else {row["binding_id"] for row in state["bindings"]}
+        missing = [row[0] for row in db.execute("SELECT DISTINCT binding FROM relay_media") if row[0] not in active]
+        removed = 0
+        for start in range(0, len(missing), 128):
+            batch = missing[start:start+128]
+            try:
+                result = pairing.request(root, state, "device/relay/media/retired",
+                                         account_ref=state["account_ref"], bindings=batch)
+            except pairing.DeviceRevoked:
+                raise
+            except CollectionError:
+                # An unavailable cleanup check must not pause unrelated streams.
+                break
+            if (not isinstance(result, dict) or result.get("device_id") != state["device_id"]
+                    or result.get("pairing_id") != state["pairing_id"]
+                    or not isinstance(result.get("retired"), list)
+                    or any(scope not in batch for scope in result["retired"])):
+                break
+            with db:
+                removed += db.executemany("DELETE FROM relay_media WHERE binding=?",
+                                          [(scope,) for scope in result["retired"]]).rowcount
+        return removed
+
+
 def rotate(db, path, root, args, bindings, stats):
     if not bindings:
         return
@@ -285,6 +317,8 @@ def rotate(db, path, root, args, bindings, stats):
                 if more and sent < QUANTUM:
                     ready.append((binding, collected, sent))
     if errors:
+        if any(error.code in {"authorization_changed", "pairing_rejected"} for error in errors):
+            stats["media_retired"] += reconcile_media(root, pairing.load(root/"pairing.json"), recheck_all=True)
         stats["paused"] = len(errors)
         if not getattr(args, "interval", None):
             raise errors[0]
@@ -301,11 +335,13 @@ def tick(root, args):
     path = device_state.database_path(root)
     stats = dict.fromkeys("initialized delivered retry expired failed unknown received absent".split(), 0)
     stats.update(dict.fromkeys(relay_media.COUNTERS, 0))
+    stats["media_retired"] = 0
     with closing(connect(path)) as db:
         db.executescript(SCHEMA)
         stats["expired"] = sweep(db, stats)
         if not args.cleanup_only:
             state, _ = authorize(root, args)
+            stats["media_retired"] = reconcile_media(root, state)
             rotate(db, path, root, args, state["bindings"], stats)
         return dict(stats, pending=db.execute("SELECT count(*) FROM pending").fetchone()[0],
                     media_pending=db.execute("SELECT count(*) FROM relay_media").fetchone()[0])

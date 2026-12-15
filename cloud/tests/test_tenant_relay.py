@@ -108,8 +108,11 @@ class RelayFixture(HTTPSFixture):
         self.history = "history-" + self.mark
         self.inputs = {}
 
+    def client_entry(self):
+        return ["-m", "client"]
+
     def cli(self, root, *args, fail=False, background=False):
-        cmd = [sys.executable, "-m", "client", "--state-dir", root/"state", *(args or ["relay"])]
+        cmd = [sys.executable, *self.client_entry(), "--state-dir", root/"state", *(args or ["relay"])]
         env = dict(HOME=str(root), TMPDIR=str(root/"temp"), PATH=os.defpath)
         if background:
             return subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

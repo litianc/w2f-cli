@@ -152,6 +152,14 @@ def verify_target(settings, row, chat):
         return False
 
 
+def binding_deadline(tenant, device):
+    """Shared by creation and explicit tenant operations only, never by relay traffic."""
+    return required(tenant.db.execute("""SELECT least(expires_at,
+            clock_timestamp()+make_interval(mins=>%s)) AS deadline
+        FROM access_devices WHERE tenant_id=%s AND id=%s AND enabled AND expires_at>clock_timestamp()""",
+        (tenant.settings.binding_minutes, tenant.id, device)).fetchone())["deadline"]
+
+
 def bind(tenant, device, source, application, revision, chat):
     db = tenant.db
     if source not in sources(tenant, device):
@@ -169,17 +177,20 @@ def bind(tenant, device, source, application, revision, chat):
     # One immutable server-issued identity per authorization. No in-place retarget.
     result = db.execute("""INSERT INTO access_bindings
         (id,tenant_id,device_id,source_ref,application_id,chat_id,enabled,expires_at)
-        SELECT %s,tenant_id,id,%s,%s,%s,true,least(expires_at,clock_timestamp()+interval '15 minutes')
+        SELECT %s,tenant_id,id,%s,%s,%s,true,%s
         FROM access_devices WHERE tenant_id=%s AND id=%s AND enabled AND expires_at>clock_timestamp()
         ON CONFLICT DO NOTHING RETURNING id""",
-        (uuid.uuid4(), source, application, chat, tenant.id, device)).fetchone()
+        (uuid.uuid4(), source, application, chat, binding_deadline(tenant, device), tenant.id, device)).fetchone()
     if not result:
         raise StoreError("binding_conflict", 409)
     return tenant.resources("bindings", result["id"])
 
 
 def unbind(tenant, item):
-    return required(tenant.db.execute("""UPDATE access_bindings SET enabled=false
+    # Close the lease on permanent revocation. A temporary pause that
+    # changes only enabled must not authorize destruction of pending media.
+    return required(tenant.db.execute("""UPDATE access_bindings
+        SET enabled=false,expires_at=least(expires_at,clock_timestamp())
         WHERE tenant_id=%s AND id=%s RETURNING id,enabled""", (tenant.id, item)).fetchone())
 
 
@@ -188,15 +199,26 @@ def snapshot(db, settings, owner, device, selection):
     if selection is not None:
         db.execute("UPDATE access_devices SET sources=%s WHERE tenant_id=%s AND id=%s",
                    (selection, owner, item))
-        db.execute("""UPDATE access_bindings SET enabled=false WHERE tenant_id=%s AND device_id=%s
+        db.execute("""UPDATE access_bindings SET enabled=false,expires_at=least(expires_at,clock_timestamp())
+            WHERE tenant_id=%s AND device_id=%s
             AND NOT (source_ref=ANY(%s))""", (owner, item, selection))
     active = db.execute("""SELECT a.*,b.id AS binding_id,b.chat_id FROM access_bindings b
         JOIN access_apps a ON a.id=b.application_id AND a.tenant_id=b.tenant_id
         WHERE b.tenant_id=%s AND b.device_id=%s AND b.enabled""", (owner, item)).fetchall()
+    unavailable = set()
     for row in active:
-        if not row["enabled"] or not verify_target(settings, row, row["chat_id"]):
-            db.execute("UPDATE access_bindings SET enabled=false WHERE tenant_id=%s AND id=%s",
-                       (owner, row["binding_id"]))
+        try:
+            valid = row["enabled"] and checked_transport(settings, row, row["chat_id"])
+        except DeliveryError as exc:
+            if exc.outcome != "failed":
+                # Do not roll back a deselection because another target is
+                # offline. Omit that target without ending its authorization.
+                unavailable.add(row["binding_id"])
+                continue
+            valid = False
+        if not valid:
+            db.execute("""UPDATE access_bindings SET enabled=false,expires_at=least(expires_at,clock_timestamp())
+                WHERE tenant_id=%s AND id=%s""", (owner, row["binding_id"]))
     expire(db, owner)
     if not db.execute("SELECT 1 FROM access_devices WHERE id=%s AND tenant_id=%s AND enabled",
                       (item, owner)).fetchone():
@@ -204,7 +226,8 @@ def snapshot(db, settings, owner, device, selection):
     bindings = db.execute("""SELECT id AS binding_id,id AS stream_id,source_ref,expires_at
         FROM access_bindings WHERE tenant_id=%s AND device_id=%s AND enabled
         AND expires_at>clock_timestamp() ORDER BY id""", (owner, item)).fetchall()
-    return dict(device_id=item, pairing_id=device["pairing_id"], expires_at=device["expires_at"], bindings=bindings)
+    return dict(device_id=item, pairing_id=device["pairing_id"], expires_at=device["expires_at"],
+                bindings=[row for row in bindings if row["binding_id"] not in unavailable])
 
 
 def sync(store, token, account, selection=None):
@@ -251,3 +274,23 @@ def relay_snapshot(store, token, account):
                      expires_at=r["deadline"]) for r in rows if r["binding_id"]]
     return dict(device_id=device["device_id"], pairing_id=device["pairing_id"],
                 expires_at=device["expires_at"], bindings=bindings)
+
+
+def retired(store, token, account, bindings):
+    """Only publish positive, device-scoped evidence of permanent retirement."""
+    with store.connection() as db:
+        device = db.execute("""SELECT id,tenant_id,pairing_id,account_ref FROM access_devices
+            WHERE token_hash=%s AND enabled AND expires_at>clock_timestamp()""", (digest(token),)).fetchone()
+        if not device:
+            raise StoreError("device_unauthorized", 401)
+        if device["account_ref"] != account:
+            raise StoreError("binding_unauthorized", 403)
+        rows = db.execute("""SELECT b.id FROM access_bindings b JOIN access_devices d
+              ON (d.tenant_id,d.id)=(b.tenant_id,b.device_id)
+            WHERE b.tenant_id=%s AND b.device_id=%s AND b.id=ANY(%s::uuid[])
+              AND (b.expires_at<=clock_timestamp() OR NOT (b.source_ref=ANY(d.sources))
+                OR EXISTS (SELECT 1 FROM access_bindings newer
+                    WHERE (newer.tenant_id,newer.device_id,newer.source_ref)=(b.tenant_id,b.device_id,b.source_ref)
+                      AND newer.id<>b.id AND newer.enabled AND newer.expires_at>clock_timestamp()))""",
+            (device["tenant_id"], device["id"], bindings)).fetchall()
+        return dict(device_id=device["id"], pairing_id=device["pairing_id"], retired=[r["id"] for r in rows])

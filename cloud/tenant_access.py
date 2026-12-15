@@ -247,7 +247,8 @@ class Tenant:
             self.db.execute("""UPDATE access_apps SET enabled=%s,revision=revision+1
                 WHERE tenant_id=%s AND id=%s""", (enabled, self.id, item))
         # A changed credential or state needs explicit target confirmation again.
-        self.db.execute("UPDATE access_bindings SET enabled=false WHERE tenant_id=%s AND application_id=%s AND enabled",
+        self.db.execute("""UPDATE access_bindings SET enabled=false,expires_at=least(expires_at,clock_timestamp())
+                        WHERE tenant_id=%s AND application_id=%s""",
                         (self.id, item))
         return self.resources("apps", item)
 

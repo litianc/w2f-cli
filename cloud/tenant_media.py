@@ -60,7 +60,9 @@ def summary(tenant):
         count(*) FILTER (WHERE state IN ('waiting','retryable')) AS pending,
         count(*) FILTER (WHERE state='unknown') AS unknown,
         count(*) FILTER (WHERE state IN ('terminal_rejected','expired')) AS failed,
-        max(error_code) AS error_code
+        max(error_code) AS error_code,
+        coalesce(array_agg(DISTINCT error_code ORDER BY error_code)
+            FILTER (WHERE error_code IS NOT NULL), '{}'::text[]) AS error_codes
         FROM access_relay_media WHERE tenant_id=%s GROUP BY binding_id""", (tenant.id,)).fetchall()
 
 

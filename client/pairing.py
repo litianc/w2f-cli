@@ -20,6 +20,10 @@ from client.upload import NoRedirect, endpoint_material
 from w2f_protocol.relay import API_PREFIX, HEADER, PROTOCOL, encode
 
 
+class DeviceRevoked(CollectionError):
+    """Positive, authenticated revocation. A bare HTTP rejection is insufficient."""
+
+
 def device_key(path):
     key = read_private(path.with_name("device.key"))
     if len(key) != 32:
@@ -77,7 +81,9 @@ def context(reader):
         result = json.loads(proc.stdout)
         data = result["data"]
         account, groups = data["account"], data["groups"]
-        if (result["ok"] is not True or not isinstance(account, str) or not account.strip()
+        if (result["ok"] is not True or data.get("partial", False) is not False
+                or data.get("has_more", False) is not False or data.get("complete", True) is not True
+                or not isinstance(account, str) or not account.strip()
                 or not isinstance(groups, list) or not all(isinstance(g, str) for g in groups)):
             raise ValueError()
         return account, {g for g in groups if re.fullmatch(r"[^\s@]{1,128}@chatroom", g)}
@@ -107,11 +113,19 @@ def exchange(ca, req):
                 raise CollectionError("protocol_mismatch", "服务端中继协议不匹配，请核对端云版本")
             return json.loads(raw)
     except urllib.error.HTTPError as error:
-        error.close()
         if error.code == 401:
-            if error.headers.get(HEADER) != PROTOCOL:
-                raise CollectionError("protocol_mismatch", "服务端中继协议不匹配，请核对端云版本")
+            with error:
+                if error.headers.get(HEADER) != PROTOCOL:
+                    raise CollectionError("protocol_mismatch", "服务端中继协议不匹配，请核对端云版本")
+                try:
+                    raw = error.read(513)
+                    proof = json.loads(raw) if len(raw) <= 512 else None
+                except (OSError, http.client.HTTPException, ValueError, RecursionError):
+                    proof = None
+                if proof == {"error": "device_unauthorized"} and req.has_header("Authorization"):
+                    raise DeviceRevoked("device_unauthorized", "设备尚未配对或授权已失效") from None
             raise CollectionError("device_unauthorized", "设备尚未配对或授权已失效") from None
+        error.close()
         if 500 <= error.code < 600:
             raise CollectionError("pairing_unconfirmed", "服务暂不可用，已暂停") from None
         if error.code == 429:
@@ -228,7 +242,9 @@ def synchronize(root, args, *, identities=None):
                 save(path, state)
         if state.get("revoking"):
             # Retry after an outage even if the old account reappears. Don't upload the new identity.
-            request(root, state, "device")
+            revoked = request(root, state, "device")
+            if revoked == {"id": state.get("device_id"), "enabled": False}:
+                raise DeviceRevoked("account_changed", "账号已切换，请在新目录重新配对")
             raise CollectionError("account_changed", "账号已切换，请在新目录重新配对")
         available = {reference(state, "group", g): g for g in groups}
         if identities is not None:
@@ -271,7 +287,18 @@ def run(args):
     root = Path(args.state_dir).expanduser()
     # A retry after a lost response need not have the original ticket.
     with device_state.locked(root, create=args.command == "pair", before_create=lambda: ticket(args.code_file)):
-        if args.command == "relay":
-            from client.relay import tick
-            return tick(root, args)
-        return synchronize(root, args)
+        try:
+            if args.command == "relay":
+                from client.relay import tick
+                return tick(root, args)
+            result = synchronize(root, args)
+            if (root/"relay.sqlite3").exists():
+                from client.relay import reconcile_media
+                reconcile_media(root, load(root/"pairing.json"))
+            return result
+        except DeviceRevoked:
+            # The directory lock is still held, and relay workers have joined.
+            if (root/"relay.sqlite3").exists():
+                from client.relay import reconcile_media
+                reconcile_media(root, None)
+            raise
