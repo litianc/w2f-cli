@@ -3,3 +3,4 @@ pypinyin>=0.53,<1
 cryptography>=44,<47
 sqlcipher3-wheels>=0.5.7
 zstandard>=0.22
+pywin32>=306 ; sys_platform == "win32"

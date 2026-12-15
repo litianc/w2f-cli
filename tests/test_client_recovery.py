@@ -1,4 +1,5 @@
 """The persisted pre-upload state and public receipt boundary survive upgrade/retry."""
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -22,7 +23,7 @@ class ClientRecovery(unittest.TestCase):
         self.event = dict(event_id=str(uuid.uuid4()), stream_id=self.stream, sequence=1,
             message=dict(local_id=12, talker='synthetic-room', text='迁移保留 😀',create_time=10,kind_name='text',local_type=1))
         # Published v040-1 disk format, intentionally independent of the current initializer.
-        with sqlite3.connect(self.root / 'collector.sqlite3') as db:
+        with closing(sqlite3.connect(self.root / 'collector.sqlite3')) as db, db:
             db.executescript('''
                 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                 CREATE TABLE streams(id TEXT PRIMARY KEY,talker TEXT UNIQUE NOT NULL,
@@ -71,7 +72,7 @@ class ClientRecovery(unittest.TestCase):
 
     def test_upgraded_status_remains_readable_during_a_writer_transaction(self):
         self.collector.status()
-        with sqlite3.connect(self.root / 'collector.sqlite3') as writer:
+        with closing(sqlite3.connect(self.root / 'collector.sqlite3')) as writer, writer:
             writer.execute('BEGIN IMMEDIATE')
             result = subprocess.run([sys.executable, '-m', 'client', '--state-dir', str(self.root), 'status'],
                 cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, encoding='utf-8', timeout=3)

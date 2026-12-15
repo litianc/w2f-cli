@@ -1,4 +1,5 @@
 """Protocol normalization, original-first staging, capacity, and v040-1..4 upgrade tests."""
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -17,6 +18,8 @@ from client.collector import Collector
 from client.upload import Uploader
 from w2f_protocol.ingest import ProtocolError, VERSION, digest, validate_event
 from w2f_protocol.media import parse_file_metadata, parse_link_metadata, parse_reply_metadata
+
+from tests.client_fixture import make_reader
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -158,10 +161,8 @@ class ProtocolMediaValidationTests(unittest.TestCase):
             resources = root / 'resources.json'
             source.write_text('[]', encoding='utf-8')
             resources.write_text('{}', encoding='utf-8')
-            reader = root / 'reader'
-            reader.write_text('#!/usr/bin/env python3\n' + READER_SCRIPT, encoding='utf-8')
-            reader.chmod(0o700)
-            env = {**os.environ, 'CLIENT_MEDIA_SOURCE': str(source), 'CLIENT_MEDIA_RESOURCES': str(resources)}
+            reader, env = make_reader(root, READER_SCRIPT, CLIENT_MEDIA_SOURCE=str(source),
+                                      CLIENT_MEDIA_RESOURCES=str(resources))
 
             def cli(*args):
                 p = subprocess.run(
@@ -221,15 +222,10 @@ class ClientMediaCollectionTests(unittest.TestCase):
         self.media_src.mkdir()
         self.source.write_text('[]', encoding='utf-8')
         self.resources.write_text('{}', encoding='utf-8')
-        self.env = {
-            **os.environ,
-            'CLIENT_MEDIA_SOURCE': str(self.source),
-            'CLIENT_MEDIA_RESOURCES': str(self.resources),
-        }
-        reader = self.root / 'reader'
-        reader.write_text('#!/usr/bin/env python3\n' + READER_SCRIPT, encoding='utf-8')
-        reader.chmod(0o700)
-        self.reader = reader
+        self.reader, self.env = make_reader(
+            self.root, READER_SCRIPT, CLIENT_MEDIA_SOURCE=str(self.source),
+            CLIENT_MEDIA_RESOURCES=str(self.resources),
+        )
 
     def _cli(self, *args, ok=True, env=None):
         p = subprocess.run(
@@ -504,7 +500,7 @@ class ClientMediaCollectionTests(unittest.TestCase):
         stream = str(uuid.uuid4())
         ev_id = str(uuid.uuid4())
         msg = dict(local_id=10, talker='room', text='历史待传', create_time=10, kind_name='text', local_type=1)
-        with sqlite3.connect(legacy_dir / 'collector.sqlite3') as db:
+        with closing(sqlite3.connect(legacy_dir / 'collector.sqlite3')) as db, db:
             db.executescript('''
                 CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
                 CREATE TABLE streams(id TEXT PRIMARY KEY,talker TEXT UNIQUE NOT NULL,

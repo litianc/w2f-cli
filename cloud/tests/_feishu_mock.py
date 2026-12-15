@@ -20,6 +20,8 @@ class FeishuMockServer:
         self.apps: dict[str, str] = {}
         self.app_modes: dict[str, str] = {}
         self.chat_modes: dict[str, str] = {}
+        self.probe_modes = {}
+        self.retry_after = "1"
         self.fail_once_modes: dict[str, str] = {}
         self.departments: dict[str, dict[str, dict]] = {}
         self.scopes: dict[str, dict] = {}
@@ -34,6 +36,8 @@ class FeishuMockServer:
         self.receipts: dict[tuple[str, str], str] = {}
         self.created_seq = 0
         self.msg_seq = 0
+        self.accepted = threading.Event()
+        self.release = threading.Event()
         self.image_seq = 0
         self.file_seq = 0
 
@@ -48,7 +52,7 @@ class FeishuMockServer:
                 self.send_response(status)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(raw)))
-                self.send_header('Retry-After', '1')
+                self.send_header('Retry-After', outer.retry_after)
                 self.end_headers()
                 self.wfile.write(raw)
 
@@ -76,7 +80,10 @@ class FeishuMockServer:
                     if mode == 'no_bot':
                         self.reply(400, dict(code=232025, msg='bot not enabled'))
                         return
-                    self.reply(200, dict(code=0, bot=dict(activate_status=2, app_name='MockBot', open_id='ou_verify_bot')))
+                    bot = dict(activate_status=1 if mode == 'bot_inactive' else 2, app_name='MockBot')
+                    if mode != 'bot_missing_id':
+                        bot['open_id'] = 'ou_verify_bot'
+                    self.reply(200, dict(code=0, bot=bot))
                     return
 
                 if path == '/open-apis/contact/v3/users/find_by_department':
@@ -268,6 +275,17 @@ class FeishuMockServer:
                         outer.requests.append(dict(method='GET', path=self.path, app_id=app_id, body=None))
                         mode = outer.app_modes.get(app_id, 'success')
                         chat = outer.chats.get(app_id, {}).get(chat_id)
+                    fault = outer.probe_modes.get(chat_id)
+                    if fault:
+                        outer.accepted.set()
+                        if fault == "slow":
+                            outer.release.wait(8)
+                        elif fault == "disconnect":
+                            self.close_connection = True
+                            return
+                        else:
+                            self.reply(503, dict(code=500))
+                            return
                     if mode == 'permission_chats':
                         self.reply(400, dict(code=99991672, msg='missing im:chat:readonly'))
                         return
@@ -278,6 +296,8 @@ class FeishuMockServer:
                         code=0,
                         data=dict(
                             chat_id=chat['chat_id'],
+                            chat_mode=chat.get('chat_mode', 'group'),
+                            external=chat.get('external', False),
                             name=chat['name'],
                             description=chat.get('description', ''),
                             owner_id=chat.get('owner_id', ''),
@@ -351,6 +371,9 @@ class FeishuMockServer:
                             body=dict(fields=fields, files={k: dict(filename=v['filename'], byte_size=len(v['data'])) for k, v in files.items()}),
                         ))
                         mode = outer.fail_once_modes.pop(f'{app_id}:{path}', None) or outer.app_modes.get(app_id, 'success')
+                    if mode == 'hold_upload':
+                        outer.accepted.set()
+                        outer.release.wait(12)
                     if mode in {'media_rate', 'rate'}:
                         self.reply(429, dict(code=230020, msg='rate limited'))
                         return
@@ -418,6 +441,9 @@ class FeishuMockServer:
                         outer.requests.append(dict(method='POST', path=self.path, app_id=app_id, body=dict(app_id=app_id)))
                         expected = outer.apps.get(app_id)
                         mode = outer.app_modes.get(app_id, 'success')
+                    if mode == 'auth_rate':
+                        self.reply(429, dict(code=99991400))
+                        return
                     if expected != app_secret or mode == 'auth_rejected':
                         self.reply(400, dict(code=10003, msg='invalid credentials'))
                         return
@@ -575,6 +601,11 @@ class FeishuMockServer:
                                 uuid=body.get('uuid'),
                                 message_id=msg_id,
                             ))
+                    if chat_mode == 'hold_reply':
+                        outer.accepted.set()
+                        outer.release.wait(12)
+                        self.close_connection = True
+                        return
                     self.reply(200, dict(code=0, data=dict(message_id=msg_id)))
                     return
 
@@ -612,6 +643,16 @@ class FeishuMockServer:
                                 uuid=body.get('uuid'),
                                 message_id=msg_id,
                             ))
+                    if chat_mode == "slow":
+                        outer.accepted.set()
+                        outer.release.wait(8)
+                    if chat_mode == "hold_receipt":
+                        outer.accepted.set()
+                        outer.release.wait(15)
+                        self.close_connection = True
+                        return
+                    if chat_mode == "bad_receipt":
+                        msg_id = "invalid"
                     self.reply(200, dict(code=0, data=dict(message_id=msg_id)))
                     return
 

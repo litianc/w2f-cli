@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -249,6 +248,19 @@ def _is_lock_contended_error(exc: OSError) -> bool:
     return isinstance(exc, BlockingIOError) or exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES)
 
 
+def _require_fcntl():
+    """Keep parser registration and test discovery independent of POSIX locks."""
+    if sys.platform == 'win32':
+        raise CollectionError('unsupported_platform', 'Windows 不支持 mac 服务，请在 macOS 上运行')
+    try:
+        import fcntl
+    except ModuleNotFoundError as exc:
+        if exc.name != 'fcntl':
+            raise
+        raise CollectionError('unsupported_platform', 'mac 服务需要支持文件锁的 macOS Python 环境') from None
+    return fcntl
+
+
 class InstanceLock:
     """Exclusive fcntl.flock lock preventing duplicate resident collectors per state_dir."""
 
@@ -268,6 +280,7 @@ class InstanceLock:
     def acquire(self) -> 'InstanceLock':
         if self._fd is not None:
             return self
+        fcntl = _require_fcntl()
         _ensure_private_dir(self.service_dir, mode=0o700)
         if self.lock_path.is_symlink():
             raise CollectionError('state_path', f'实例锁文件不能是符号链接: {self.lock_path}')
@@ -317,6 +330,7 @@ class InstanceLock:
     def release(self) -> None:
         if self._fd is None:
             return
+        fcntl = _require_fcntl()
         fd = self._fd
         self._fd = None
         try:
@@ -345,6 +359,7 @@ class InstanceLock:
 
 def inspect_lock(state_dir: Path | str, service_dir: Path | str | None = None) -> dict:
     """Inspect single-instance lock state without creating or mutating lock metadata."""
+    fcntl = _require_fcntl()
     norm_state = normalize_abs_no_symlink(state_dir, reject_root=True)
     norm_service = (
         normalize_abs_no_symlink(service_dir, code='state_path')
@@ -654,8 +669,29 @@ def run_resident_loop(
         }
 
     lock = InstanceLock(norm_state, profile=valid_profile, service_dir=norm_service)
+    event = stop_event or threading.Event()
+    shutdown_signal = {'name': None}
+    previous_handlers = {}
+
+    def _handle_signal(signum, _frame):
+        try:
+            shutdown_signal['name'] = signal.Signals(signum).name
+        except ValueError:
+            shutdown_signal['name'] = str(signum)
+        event.set()
+
+    def restore_handlers():
+        for sig, handler in previous_handlers.items():
+            signal.signal(sig, handler)
+
+    # stop_service can signal us as soon as acquire publishes our PID.
+    acquired = False
     try:
+        if install_signal_handlers and threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous_handlers[sig] = signal.signal(sig, _handle_signal)
         lock.acquire()
+        acquired = True
     except LockContentionError as exc:
         return {
             'ok': False,
@@ -669,23 +705,10 @@ def run_resident_loop(
             'cycles_completed': 0,
             'exit_code': 2,
         }
+    finally:
+        if not acquired:
+            restore_handlers()
 
-    event = stop_event or threading.Event()
-    shutdown_signal = {'name': None}
-    previous_handlers = {}
-    if install_signal_handlers and threading.current_thread() is threading.main_thread():
-        def _handle_signal(signum, _frame):
-            try:
-                shutdown_signal['name'] = signal.Signals(signum).name
-            except ValueError:
-                shutdown_signal['name'] = str(signum)
-            event.set()
-
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            previous_handlers[sig] = signal.getsignal(sig)
-            signal.signal(sig, _handle_signal)
-
-    uploader = None if local_only else uploader_factory(collector, clock=clock)
     cycles_completed = 0
     consecutive_errors = 0
     attention_required = None
@@ -698,12 +721,13 @@ def run_resident_loop(
     shutdown_reason = 'max_cycles'
 
     try:
+        uploader = None if local_only else uploader_factory(collector, clock=clock)
         _update_service_state(
             norm_service,
             profile=valid_profile,
             state_dir=str(norm_state),
             service_dir=str(norm_service),
-            user_stopped=False,
+            **({'user_stopped': False} if ignore_stopped else {}),
             running_pid=os.getpid(),
             last_started_at=clock(),
             attention_required=None,
@@ -840,8 +864,7 @@ def run_resident_loop(
             })
         finally:
             lock.release()
-            for sig, handler in previous_handlers.items():
-                signal.signal(sig, handler)
+            restore_handlers()
 
     return sanitize_diagnostics({
         'ok': True,
@@ -1904,8 +1927,13 @@ def _resolve_cli_paths(args) -> tuple[str, Path, Path | None]:
 def run_mac_command(args) -> int:
     """Execute a parsed `client mac <subcommand>` action and print structured output."""
     try:
-        profile, state_dir, service_dir = _resolve_cli_paths(args)
+        _require_fcntl()
         cmd = args.mac_command
+        # POSIX hosts can still preview plists, inspect state and run foreground fixtures.
+        if (sys.platform != 'darwin' and cmd in {'install', 'start', 'stop', 'autostart', 'uninstall'}
+                and not args.dry_run):
+            raise CollectionError('unsupported_platform', 'LaunchAgent 管理仅支持 macOS')
+        profile, state_dir, service_dir = _resolve_cli_paths(args)
         if cmd == 'run':
             result = run_resident_loop(
                 state_dir,

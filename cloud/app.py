@@ -1,7 +1,7 @@
 """Cloud deployment entry point; never imports the single-machine runtime."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import html
 import os
 from pathlib import Path
@@ -18,7 +18,7 @@ import psycopg
 import json
 
 from cloud.media import MediaService, get_max_media_bytes
-from cloud.store import Store, StoreError
+from cloud.store import LEGACY_READY, Store, StoreError
 from w2f_protocol.ingest import MAX_BODY, ProtocolError
 
 
@@ -34,16 +34,32 @@ class Settings:
     release: str
     data_dir: Path
     admin_user: str
-    admin_password: str
-    database_password: str
+    admin_password: str = field(repr=False)
+    database_password: str = field(repr=False)
     database_host: str = "db"
     database_port: int = 5432
+    master_key_file: Path | None = None
+    feishu_base_url: str = "https://open.feishu.cn"
+    binding_minutes: int = 24 * 60
+
+    def __post_init__(self):
+        if type(self.binding_minutes) is not int or not 1 <= self.binding_minutes <= 24 * 60:
+            raise ValueError("W2F_BINDING_MINUTES must be an integer from 1 to 1440")
+
+    @property
+    def tenant_mode(self):
+        return self.environment in {"v050-selfhost", "v050-ci"}
 
     @classmethod
     def from_env(cls, role="api") -> "Settings":
         environment = os.environ["W2F_CLOUD_ENVIRONMENT"]
-        if environment not in {"v040-local", "v040-ci", "v040-prototype"}:
-            raise ValueError("An explicit v0.4.0 environment is required")
+        tenant = environment in {"v050-selfhost", "v050-ci"}
+        if tenant and role != "api":
+            raise ValueError("Legacy processes are disabled in tenant mode")
+        if tenant and not os.environ.get("W2F_MASTER_KEY_FILE"):
+            raise ValueError("A separate tenant master key file is required")
+        if not tenant and environment not in {"v040-local", "v040-ci", "v040-prototype"}:
+            raise ValueError("An explicit cloud environment is required")
         data_dir = Path(os.environ["W2F_CLOUD_DATA_DIR"])
         if not data_dir.is_absolute() or data_dir.resolve() in {Path.home(), Path("/")}:
             raise ValueError("A dedicated data directory is required")
@@ -54,17 +70,26 @@ class Settings:
             raise ValueError("Dedicated passwords must contain at least 24 characters")
         if role == "sender":
             passwords.insert(0, "")
+        options = {}
+        if tenant and "W2F_BINDING_MINUTES" in os.environ:
+            minutes = os.environ["W2F_BINDING_MINUTES"]
+            if not minutes.isascii() or not minutes.isdigit() or len(minutes) > 4:
+                raise ValueError("Invalid W2F_BINDING_MINUTES")
+            options["binding_minutes"] = int(minutes)
         return cls(environment, os.environ.get("W2F_RELEASE", "local"), data_dir,
                    os.environ.get("W2F_ADMIN_USER", "admin"), *passwords,
                    os.environ.get("W2F_DATABASE_HOST", "db"),
-                   int(os.environ.get("W2F_DATABASE_PORT", "5432")))
+                   int(os.environ.get("W2F_DATABASE_PORT", "5432")),
+                   Path(os.environ["W2F_MASTER_KEY_FILE"]) if tenant else None,
+                   os.environ.get("W2F_FEISHU_BASE_URL", "https://open.feishu.cn"), **options)
 
 
 def check_dependencies(settings: Settings) -> None:
     with psycopg.connect(host=settings.database_host, port=settings.database_port,
                         dbname="w2f", user="w2f", password=settings.database_password,
                         connect_timeout=3, options="-c statement_timeout=3000") as connection:
-        connection.execute("SELECT version FROM w2f_schema WHERE version=1").fetchone()
+        if not connection.execute(LEGACY_READY).fetchone():
+            raise StoreError("incompatible_database", 503)
     # Test the actual writable mount, not just the existence of its directory.
     with tempfile.TemporaryFile(dir=settings.data_dir) as probe:
         probe.write(b"w2f-ready")
@@ -73,9 +98,13 @@ def check_dependencies(settings: Settings) -> None:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
+    if settings.tenant_mode:
+        from cloud.tenant_api import create_tenant_app
+        return create_tenant_app(settings)
     app = FastAPI(title="W2F cloud", docs_url=None, redoc_url=None, openapi_url=None)
     basic = HTTPBasic()
     store = Store(settings)
+    store.serving = True
     media_svc = MediaService(store)
 
     def device_token(request: Request):
@@ -177,6 +206,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def ready():
         try:
             check_dependencies(settings)
+        except (StoreError, psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
+            return JSONResponse({"status": "unavailable", "error": "incompatible_database"}, status_code=503)
         except (psycopg.Error, OSError):
             return JSONResponse({"status": "unavailable"}, status_code=503)
         return {"status": "ok"}
