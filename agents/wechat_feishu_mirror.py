@@ -1251,6 +1251,9 @@ def recover_once(config,store,reader=source_page):
             rows=page['messages']
             if high < base or (page['has_more'] and (not rows or page.get('next')==after)):
                 raise RuntimeError('源分页游标没有推进；保留同步位置')
+            if (not rows and high == base and not page['has_more'] and state.get('phase') == 'idle'
+                    and not state.get('error') and state.get('high') is None and not store.pending_messages(bid)):
+                return 0
             for row in rows:
                 if row.get('talker')!=config['wechat_talker'] or not base < int(row['local_id']) <= high:
                     raise RuntimeError('分页源群或消息范围不匹配')
@@ -1415,9 +1418,10 @@ def stream(config, state=None):
     bid=int(config['binding_id']); token=store.acquire_lease(bid)
     stopped=threading.Event()
     wakeup=threading.Event()
-    def heartbeat():
-        while not stopped.wait(5): store.heartbeat(token,bid)
-    thread=threading.Thread(target=heartbeat,daemon=True);thread.start()
+    from integrations.poll_guard import PollGuard
+    guard = PollGuard()
+    reader = str(config.get('wechat_reader') or WECHAT_READER)
+    previous_failure = None
     from agents.group_names import group_name_loop
     threading.Thread(target=group_name_loop,args=(dict(config),store,stopped),daemon=True).start()
     if config.get('realtime_wakeup'):
@@ -1436,6 +1440,7 @@ def stream(config, state=None):
                 if not was_paused:store.update_recovery(bid,phase='paused')
                 was_paused=True;stopped.wait(0.5);continue
             if was_paused:
+                guard.last = None
                 schedule.request(time.monotonic());media_due=0;was_paused=False
             if wakeup.is_set():
                 # Clear before the scan; notifications arriving during it must
@@ -1443,17 +1448,26 @@ def stream(config, state=None):
                 wakeup.clear();schedule.request(time.monotonic())
             if schedule.ready(time.monotonic()):
                 try:
-                    from agents.manage import profile_list
-                    profile_list(store)
-                    check_control(config,store)
                     schedule.begin(time.monotonic())
-                    delivered=recover_once(config,store)
+                    sample = guard.probe(reader, (bid, config['wechat_talker'], store.get_cursor(bid)))
+                    if guard.quiet(sample):
+                        delivered = 0
+                    else:
+                        from agents.manage import profile_list
+                        profile_list(store)
+                        check_control(config,store)
+                        delivered=recover_once(config,store)
+                        previous_failure = None
+                        guard.commit(sample)
                     schedule.finish(time.monotonic(),delivered)
                 except ControlChanged:
                     schedule.request(time.monotonic());stopped.wait(0.5);continue
                 except Exception as exc:
                     phase='needs_review' if isinstance(exc,DeliveryUncertain) else 'disconnected'
-                    store.update_recovery(bid,phase=phase,error=safe_error(exc),failed_at=time.time())
+                    failure = phase, safe_error(exc)
+                    if failure != previous_failure or store.recovery(bid).get('phase') != phase:
+                        store.update_recovery(bid,phase=phase,error=failure[1],failed_at=time.time())
+                        previous_failure = failure
                     print(f'同步暂缓 binding={bid}: {safe_error(exc)}',file=sys.stderr,flush=True)
                     schedule.fail(time.monotonic());stopped.wait(0.5);continue
             if time.monotonic()>=media_due:
@@ -1472,7 +1486,7 @@ def stream(config, state=None):
             now=time.monotonic()
             stopped.wait(max(0,min(0.5,schedule.due_at-now,media_due-now)))
     finally:
-        stopped.set();thread.join(timeout=1);store.release_lease(token,bid)
+        stopped.set();store.release_lease(token,bid)
 
 
 def worker_lock(store,bid):

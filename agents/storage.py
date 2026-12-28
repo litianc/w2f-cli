@@ -530,6 +530,27 @@ class MirrorStore:
             result.append(self._binding_details(row))
         return result
 
+    def _worker_alive(self, bid, lease):
+        if not lease or lease.get("stopped_at") is not None or not lease.get("pid"):
+            return False
+        # Both old and new launchers hold this file across stream(). Never
+        # create it from the status path. Older embedders only have a lease.
+        import errno
+        from .wechat_feishu_mirror import _lock_exclusive, _unlock
+        path = self.path.resolve().parent/'locks'/f'binding-{int(bid)}.lock'
+        try:
+            with path.open('r+b') as handle:
+                try:
+                    _lock_exclusive(handle, False)
+                except OSError as exc:
+                    if exc.errno in (errno.EACCES, errno.EAGAIN):
+                        return True
+                    raise
+                _unlock(handle)
+                return False
+        except OSError:
+            return bool(lease.get('heartbeat_at') and now() - lease['heartbeat_at'] < 20)
+
     def _binding_details(self, row):
         item = dict(row)
         item["recovery"] = self.recovery(int(item["id"]))
@@ -537,7 +558,7 @@ class MirrorStore:
         item["member_tasks"] = self.list_member_tasks(int(item["id"]))
         item["name_sync_enabled"] = bool(self.setting(f'name_sync_enabled:{item["id"]}',False))
         item["name_sync"] = self.setting(f'name_sync:{item["id"]}',{})
-        item["worker_alive"] = bool(item.get("stopped_at") is None and item.get("heartbeat_at") and now() - float(item["heartbeat_at"]) < 20)
+        item["worker_alive"] = self._worker_alive(item['id'], item)
         return item
 
     def list_member_tasks(self, binding_id):
@@ -894,5 +915,5 @@ class MirrorStore:
             media_failed = db.execute("SELECT COUNT(*) FROM media_jobs m JOIN messages x ON x.id=m.message_id WHERE x.binding_id=? AND m.state IN ('failed','manual','placeholder')", (binding_id,)).fetchone()[0]
             pending = db.execute("SELECT COUNT(*) FROM confirmations WHERE status='pending'").fetchone()[0]
             last = db.execute("SELECT local_id,sender_name,kind,state,updated_at FROM messages WHERE binding_id=? ORDER BY updated_at DESC LIMIT 1", (binding_id,)).fetchone()
-        alive = bool(lease and lease.get("stopped_at") is None and now() - float(lease.get("heartbeat_at", 0)) < 20)
+        alive = self._worker_alive(binding_id, lease)
         return {"recovery": self.recovery(binding_id), "control": control, "worker": {"alive": alive, "pid": lease.get("pid") if lease else None, "heartbeat_at": lease.get("heartbeat_at") if lease else None, "started_at": lease.get("started_at") if lease else None}, "cursor": self.get_cursor(binding_id), "messages": counts, "media_failures": int(media_failed), "pending_senders": int(pending), "last_message": dict(last) if last else None}

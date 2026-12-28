@@ -18,6 +18,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # An explicit supported-platform contract, never a blanket waiver for skips.
 PLATFORM_EXCLUSIONS = {
+    # fclonefileat and APFS are macOS-specific. The independent protocol and
+    # pagination tests in test_poll_io still run on the Windows and Linux jobs.
+    'test_snapshot_io.Snapshots.test_doctor': {'win32', 'linux'},
+    'test_snapshot_io.Snapshots.test_sqlcipher_no_checkpoint_or_shm': {'win32', 'linux'},
+    'test_snapshot_io.Snapshots.test_absent_empty_partial_and_retry_exhaustion': {'win32', 'linux'},
+    'test_snapshot_io.Snapshots.test_replacement_truncate_and_wal_appearance_freeze_snapshot': {'win32', 'linux'},
+    'test_snapshot_io.Snapshots.test_concurrent_checkpoints': {'win32', 'linux'},
+    'test_snapshot_io.Snapshots.test_mutations_must_be_detected': {'win32', 'linux'},
+    'test_snapshot_io.Snapshots.test_cross_volume_budget_rate_limit_recovery_and_append': {'win32', 'linux'},
+    'test_poll_io.Fixture.test_resident_no_write_transactions_or_idle_state_flushes': {'win32', 'linux'},
+    'test_poll_io.Fixture.test_worker_liveness_without_heartbeats': {'win32'},
     # Keep Mac service skips explicit. New tests require separate platform review.
     'test_mac_client_service.SingleInstanceLockTests.test_in_process_contention_and_clean_release': {'win32'},
     'test_mac_client_service.SingleInstanceLockTests.test_stale_lock_inspection_and_recovery': {'win32'},

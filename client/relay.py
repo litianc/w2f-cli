@@ -14,6 +14,7 @@ import time
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from integrations.poll_guard import PollGuard
 from client import device_state, pairing, relay_media
 from w2f_protocol.relay_media import LABEL, TTL
 from client.collector import CollectionError, Collector
@@ -209,6 +210,8 @@ def send_head(db, root, args, binding, stats, sync, row):
 
 def sweep(db, stats):
     now = time.time()
+    if not db.execute('SELECT 1 FROM pauses WHERE resume<=? UNION ALL SELECT 1 FROM relay_media WHERE expires<=? UNION ALL SELECT 1 FROM pending WHERE expires<=? LIMIT 1', (now, now, now)).fetchone():
+        return 0
     with db:
         db.execute("DELETE FROM pauses WHERE resume<=?", (now,))
         stats["media_expired"] += db.execute("DELETE FROM relay_media WHERE expires<=?", (now,)).rowcount
@@ -324,6 +327,41 @@ def rotate(db, path, root, args, bindings, stats):
             raise errors[0]
 
 
+def _idle(db):
+    return not db.execute("SELECT 1 FROM pending UNION ALL SELECT 1 FROM relay_media "
+                          "UNION ALL SELECT 1 FROM pauses UNION ALL SELECT 1 FROM streams "
+                          "WHERE high IS NOT NULL LIMIT 1").fetchone()
+
+
+def _quiet_round(root, db, args):
+    """Only skip wholly empty rounds. Never authorize reads or sends from hints."""
+    guard = getattr(args, '_guard', None)
+    if not guard or not _idle(db):
+        if guard:
+            guard.last = None
+        return None, False
+    state = pairing.load(root/'pairing.json')
+    scope = (state['pairing_id'], state.get('device_id'), state['account_ref'],
+             tuple(state['sources']), state['bindings'])
+    sample = guard.probe(state['reader'], scope)
+    if state.get('pending_sources') or state.get('revoking'):
+        guard.last = None
+        return None, False
+    if not guard.quiet(sample):
+        return sample, False
+    guard.last = None
+    # Honor remote revocations and new bindings on every online tick.
+    remote = pairing.request(root, state, 'device/relay/snapshot', account_ref=state['account_ref'])
+    if (remote.get('device_id') == state.get('device_id') and remote.get('pairing_id') == state['pairing_id']
+            and remote.get('bindings') == state['bindings'] and remote.get('expires_at') == state.get('expires_at')):
+        pairing.valid_until(remote['expires_at'])
+        for row in remote['bindings']:
+            pairing.valid_until(row['expires_at'])
+        guard.last = sample
+        return sample, True
+    return None, False
+
+
 def tick(root, args):
     if not (root/"pairing.json").is_file():
         raise ValueError()
@@ -338,12 +376,20 @@ def tick(root, args):
     stats.update(dict.fromkeys(relay_media.COUNTERS, 0))
     stats["media_retired"] = 0
     with closing(connect(path)) as db:
-        db.executescript(SCHEMA)
+        if not getattr(args, '_schema_ready', False) or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='rotation'").fetchone():
+            db.executescript(SCHEMA)
+            args._schema_ready = True
         stats["expired"] = sweep(db, stats)
         if not args.cleanup_only:
+            sample, quiet = _quiet_round(root, db, args)
+            if quiet:
+                return dict(stats, pending=0, media_pending=0)
             state, _ = authorize(root, args)
             stats["media_retired"] = reconcile_media(root, state)
             rotate(db, path, root, args, state["bindings"], stats)
+            if sample and not any(stats.values()) and _idle(db):
+                args._guard.commit(sample)
         return dict(stats, pending=db.execute("SELECT count(*) FROM pending").fetchone()[0],
                     media_pending=db.execute("SELECT count(*) FROM relay_media").fetchone()[0])
 
@@ -352,6 +398,8 @@ def run(args):
     if ((args.interval is not None and not 1 <= args.interval <= 3600)
             or (args.rounds is not None and (args.rounds < 1 or args.interval is None))):
         raise CollectionError("invalid_arguments", "请核对 --interval 和 --rounds")
+    if args.interval:
+        args._guard = PollGuard()
     remaining = args.rounds if args.interval else 1
     while True:
         try:

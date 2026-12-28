@@ -11,6 +11,7 @@ import subprocess
 import time
 import uuid
 
+from integrations.poll_guard import PollGuard
 from client.image_codec import ImageDecodeError, decode_image_file
 from w2f_protocol.media import (
     MAX_FILE_BYTES,
@@ -56,6 +57,8 @@ def _max_media_bytes(kind):
 
 class Collector:
     def __init__(self, state_dir):
+        self.poll = PollGuard()
+        self.advanced = False
         self.root = Path(state_dir).expanduser()
         if not self.root.is_absolute() or self.root.is_symlink():
             raise CollectionError('state_path', '使用独立的绝对状态目录，不能使用符号链接')
@@ -174,6 +177,12 @@ class Collector:
         except (OSError, subprocess.TimeoutExpired, ValueError):
             raise CollectionError('reader_unavailable', '读取器未能返回有效响应；保留采集位置') from None
         if result.returncode or not isinstance(value, dict) or value.get('ok') is not True:
+            detail = value.get('error') if isinstance(value, dict) else None
+            if isinstance(detail, dict):
+                if detail.get('code') == 'snapshot_limited':
+                    raise CollectionError('snapshot_limited', '跨卷复制限频或预算不足，保留游标，稍后自动探测')
+                if detail.get('code') == 'snapshot_unstable':
+                    raise CollectionError('snapshot_unstable', '快照不稳定，保留游标，请运行 doctor --check-io')
             raise CollectionError('reader_unavailable', '读取器报告失败；保留采集位置')
         page = value.get('data')
         if (not isinstance(page, dict) or page.get('contract') != 'ordered_sync_v1'
@@ -660,8 +669,6 @@ class Collector:
         staged_files = []
         try:
             with self.database() as db:
-                # Serialize collectors before invoking the source. Status readers use WAL.
-                db.execute('BEGIN IMMEDIATE')
                 stream = dict(db.execute('SELECT * FROM streams WHERE id=?', (stream_id,)).fetchone())
                 config = dict(db.execute('SELECT key,value FROM metadata'))
                 if config.get('recovery_required'):
@@ -670,6 +677,17 @@ class Collector:
                 anchor = (dict(time=stream['page_time'], local_id=stream['page_id'])
                           if stream['page_id'] is not None else None)
                 page = self._page(config, stream['talker'], base, stream['snapshot_high'], anchor)
+                if (not page['messages'] and not page['has_more'] and not stream['error_code']
+                        and stream['snapshot_high'] is None and page['through_local_id'] == base):
+                    return False
+                # Compare under the write lock before staging anything. Concurrent
+                # progress or a restore invalidates the speculative page.
+                db.execute('BEGIN IMMEDIATE')
+                current = db.execute('SELECT * FROM streams WHERE id=?', (stream_id,)).fetchone()
+                if not current:
+                    raise CollectionError('state_changed', '采集状态已变更，请重试')
+                if dict(current) != stream or config != dict(db.execute('SELECT key,value FROM metadata')):
+                    return True  # discard stale page and re-read from the winner's cursor
                 staged, deferred, media_rows = [], [], []
                 for row in page['messages']:
                     if is_ordinary_text(row):
@@ -720,6 +738,7 @@ class Collector:
                         'UPDATE streams SET read_cursor=?,scan_base=NULL,snapshot_high=NULL,page_time=NULL,page_id=NULL,error_code=NULL,error=NULL WHERE id=?',
                         (high, stream_id),
                     )
+                self.advanced = True
                 return page['has_more']
         except BaseException:
             for p in staged_files:
@@ -730,19 +749,31 @@ class Collector:
             raise
 
     def collect(self, defer_unsupported=False, talkers=None, text_only=False):
+        self.advanced = False
         with self.database() as db:
-            rows = db.execute('SELECT id,talker FROM streams ORDER BY rowid').fetchall()
+            rows = db.execute('SELECT * FROM streams ORDER BY rowid').fetchall()
+            config = dict(db.execute('SELECT key,value FROM metadata'))
             if talkers is not None and (not talkers or not set(talkers) <= {r['talker'] for r in rows}):
                 raise CollectionError('configuration', '只能采集已经启用的明确源群')
             streams = [r['id'] for r in rows if talkers is None or r['talker'] in talkers]
+        scope = (tuple(streams), defer_unsupported, text_only, config.get('recovery_required'),
+                 tuple((r['talker'], r['read_cursor'], r['snapshot_high'], r['error_code']) for r in rows))
+        sample = self.poll.probe(config['reader'], scope)
+        if self.poll.quiet(sample):
+            return self.status()
         for stream_id in streams:
             try:
                 while self._collect_page(stream_id, defer_unsupported, text_only=text_only):
                     pass
             except CollectionError as exc:
                 with self.database() as db:
-                    db.execute('UPDATE streams SET error_code=?,error=? WHERE id=?', (exc.code, str(exc), stream_id))
-        return self.status()
+                    stored = db.execute('SELECT error_code,error FROM streams WHERE id=?', (stream_id,)).fetchone()
+                    if stored and tuple(stored) != (exc.code, str(exc)):
+                        db.execute('UPDATE streams SET error_code=?,error=? WHERE id=?', (exc.code, str(exc), stream_id))
+        result = self.status()
+        if not any(r['error_code'] or r['snapshot_high'] is not None for r in result['streams']):
+            self.poll.commit(sample)
+        return result
 
     def status(self):
         with self.database() as db:
