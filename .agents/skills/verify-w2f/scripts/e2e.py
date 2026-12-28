@@ -197,8 +197,12 @@ def lost_ack_proxy(run, data):
             raw = self.rfile.read(int(self.headers.get('Content-Length', '0'))) if self.command == 'POST' else None
             context = ssl.create_default_context(cafile=str(run / 'runtime/state/pki/ca.crt'))
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=context))
-            req = urllib.request.Request(data['url'] + self.path, data=raw,
-                headers={'Authorization':self.headers['Authorization'], 'Content-Type':'application/json'})
+            headers = {'Content-Type': 'application/json'}
+            if self.path == '/health/ready':
+                assert not self.headers.get('Authorization')
+            else:
+                headers['Authorization'] = self.headers['Authorization']
+            req = urllib.request.Request(data['url'] + self.path, data=raw, headers=headers)
             try:
                 upstream = opener.open(req, timeout=15)
             except urllib.error.HTTPError as error:

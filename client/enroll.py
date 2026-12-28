@@ -46,6 +46,7 @@ def enroll(collector, reader, account, probe_talker, url, ca_file, code_file=Non
     pending_path = collector.root/'enrollment-pending.json'
     result_path = collector.root/'enrollment-result.json'
     uploader = Uploader(collector)
+    uploader.check_ready(endpoint)
     if result_path.exists():
         saved = private_json(result_path)
         transport = uploader._config()

@@ -40,12 +40,69 @@ def atomic_write(path: Path, text: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def validate_archive(path: Path, image: str) -> str:
+def _oci_image_id(archive: tarfile.TarFile, image: str, config_id: str) -> str:
+    """Bind the containerd image ID to the same verified Docker configuration."""
+    def descriptor_json(descriptor):
+        digest = descriptor.get("digest", "")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ValueError("Invalid image descriptor digest")
+        try:
+            entry = archive.getmember("blobs/" + digest.replace(":", "/"))
+        except KeyError:
+            raise ValueError("Missing image descriptor content") from None
+        if not entry.isfile() or entry.size != descriptor.get("size") or entry.size > 1024 * 1024:
+            raise ValueError("Invalid image descriptor size")
+        data = archive.extractfile(entry).read()
+        if "sha256:" + hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("Image descriptor content does not match its digest")
+        return json.loads(data)
+
+    entry = archive.getmember("index.json")
+    if not entry.isfile() or entry.size > 65536:
+        raise ValueError("Invalid OCI index")
+    roots = json.load(archive.extractfile(entry)).get("manifests", [])
+    if len(roots) != 1:
+        raise ValueError("Only one image is allowed in the OCI index")
+    root = roots[0]
+    names = {image, "docker.io/library/" + image}
+    labels = root.get("annotations", {})
+    if (labels.get("io.containerd.image.name", image) not in names
+            or labels.get("org.opencontainers.image.ref.name", image) not in names | {image.split(":")[1]}):
+        raise ValueError("Unexpected OCI image name")
+    manifest = descriptor_json(root)
+    if "manifests" in manifest:
+        # BuildKit can include attestations alongside the single runnable image.
+        images = []
+        references = []
+        for child in manifest["manifests"]:
+            annotations = child.get("annotations", {})
+            if annotations.get("vnd.docker.reference.type") == "attestation-manifest":
+                layers = descriptor_json(child).get("layers")
+                if (child.get("platform") != {"os": "unknown", "architecture": "unknown"}
+                        or not layers or any(layer.get("mediaType") != "application/vnd.in-toto+json"
+                                             for layer in layers)):
+                    raise ValueError("Invalid image attestation")
+                references.append(annotations.get("vnd.docker.reference.digest"))
+            else:
+                images.append(child)
+        if len(images) != 1 or any(ref != images[0]["digest"] for ref in references):
+            raise ValueError("Expected one runnable image and only its attestations")
+        manifest = descriptor_json(images[0])
+    if manifest.get("config", {}).get("digest") != config_id:
+        raise ValueError("OCI image and Docker configuration differ")
+    return root["digest"]
+
+
+def validate_archive(path: Path, image: str) -> set[str]:
     with tarfile.open(path, "r:gz") as archive:
         total = 0
         count = 0
         member = None
+        names = set()
         for item in archive:
+            if item.name in names:
+                raise ValueError("Duplicate image archive entry")
+            names.add(item.name)
             total += item.size
             count += 1
             if total > 2 * 1024**3 or count > 30000:
@@ -70,7 +127,13 @@ def validate_archive(path: Path, image: str) -> str:
                 or metadata.get("config", {}).get("Labels", {}).get("org.opencontainers.image.revision")
                 != image.rsplit(":", 1)[1]):
             raise ValueError("Image platform or release identity does not match")
-        return "sha256:" + hashlib.sha256(data).hexdigest()
+        config_id = "sha256:" + hashlib.sha256(data).hexdigest()
+        identities = {config_id}
+        if "index.json" in names:
+            if config.name != "blobs/" + config_id.replace(":", "/"):
+                raise ValueError("Unexpected OCI configuration path")
+            identities.add(_oci_image_id(archive, image, config_id))
+        return identities
 
 
 class ReleaseManager:
@@ -247,16 +310,16 @@ class ReleaseManager:
                     if total > MAX_ARCHIVE_BYTES:
                         raise ValueError("Image archive exceeds release limit")
                     output.write(chunk)
-            image_id = validate_archive(archive, image)
+            image_ids = validate_archive(archive, image)
             try:
                 existing = json.loads(self.run(["docker", "image", "inspect", image]).stdout)[0]["Id"]
             except subprocess.CalledProcessError:
                 existing = None
-            if existing and existing != image_id:
+            if existing and existing not in image_ids:
                 raise ValueError("Refusing to replace an existing commit with different image content")
             if not existing:
                 self.run(["docker", "load", "-i", str(archive)])
-        if self.describe_image(image)["id"] != image_id:
+        if self.describe_image(image)["id"] not in image_ids:
             raise ValueError("Loaded image ID does not match archive")
         self.activate(image)
 

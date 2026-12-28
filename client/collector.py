@@ -158,7 +158,8 @@ class Collector:
             db.close()
         return self.status()
 
-    def _page(self, config, talker, base, high=None, anchor=None):
+    @staticmethod
+    def _page(config, talker, base, high=None, anchor=None):
         command = [
             config['reader'], 'sync-page', '--talker', talker,
             '--after-local-id', str(base), '--limit', config['page_size'],

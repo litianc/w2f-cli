@@ -1,6 +1,7 @@
 """Isolated unit and CLI integration tests for Mac service, LaunchAgent, lock, uninstall, and doctor."""
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -110,6 +111,7 @@ class FakeLaunchctl:
         return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
 
 
+@unittest.skipIf(sys.platform == 'win32', 'Mac service tests require POSIX locks and process semantics')
 class MacServiceTestBase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='w2f-mac-test-')
@@ -510,6 +512,35 @@ class ResidentLoopAndSignalTests(MacServiceTestBase):
         self.assertEqual(res['status'], 'not_enrolled')
         self.assertEqual(res['exit_code'], 1)
 
+    def test_sigterm_as_soon_as_lock_pid_is_visible(self):
+        self.init_client()
+        # Signal the fixture itself at the first observable lock boundary, before
+        # acquire() returns to the resident loop. Never signal the test runner.
+        program = """
+import os, runpy, signal
+from client.mac_service import InstanceLock, _update_service_state
+acquire = InstanceLock.acquire
+def stop_immediately(lock):
+    acquire(lock)
+    _update_service_state(lock.service_dir, user_stopped=True)
+    os.kill(os.getpid(), signal.SIGTERM)
+    return lock
+InstanceLock.acquire = stop_immediately
+runpy.run_module('client', run_name='__main__', alter_sys=True)
+"""
+        proc = subprocess.run(
+            [sys.executable, '-c', program, '--state-dir', str(self.state_dir),
+             'mac', 'run', '--service-dir', str(self.service_dir), '--local-only', '--max-cycles', '1'],
+            cwd=ROOT, env=self.env, capture_output=True, text=True, encoding='utf-8', timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertEqual(result['signal'], 'SIGTERM')
+        self.assertEqual(result['cycles_completed'], 0)
+        state = json.loads((self.service_dir / 'service-state.json').read_text(encoding='utf-8'))
+        self.assertTrue(state['user_stopped'])
+        self.assertFalse(inspect_lock(self.state_dir, self.service_dir)['locked'])
+
     def test_subprocess_collect_contention_and_graceful_sigterm(self):
         self.write_source_rows(1)
         self.init_client()
@@ -567,7 +598,7 @@ class ResidentLoopAndSignalTests(MacServiceTestBase):
         self.assertFalse(lock_after['locked'])
         self.assertFalse(lock_after['stale'])
 
-        with sqlite3.connect(self.state_dir / 'collector.sqlite3') as conn:
+        with closing(sqlite3.connect(self.state_dir / 'collector.sqlite3')) as conn:
             self.assertEqual(conn.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
         self.assertEqual(Collector(self.state_dir).status()['pending_count'], 3)
 
@@ -876,16 +907,25 @@ class DoctorAndInstallerTests(MacServiceTestBase):
         self.assertFalse(bad['ok'])
 
     def test_install_mac_client_sh_syntax_and_dry_run_smoke(self):
-        installer = ROOT / 'scripts' / 'install_mac_client.sh'
-        syntax = subprocess.run(['/bin/bash', '-n', str(installer)], capture_output=True, text=True)
+        # Run only fixed fixture scripts. The QA guard must still reject a general shell.
+        source = (ROOT / 'scripts' / 'install_mac_client.sh').read_bytes()
+        scripts = self.root / 'scripts'
+        scripts.mkdir()
+        lint = scripts / 'syntax.sh'
+        lint.write_bytes(b'#!/bin/bash -n\n' + source)
+        lint.chmod(0o700)
+        syntax = subprocess.run([str(lint)], capture_output=True, text=True, timeout=15)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
+        installer = scripts / 'install_mac_client.sh'
+        installer.write_bytes(source)
+        installer.chmod(0o700)
         smoke_state = self.root / 'smoke' / 'state'
         smoke_venv = self.root / 'smoke' / 'venv'
         smoke_plist = self.root / 'smoke' / 'LaunchAgents'
         res = subprocess.run(
             [
-                '/bin/bash', str(installer),
+                str(installer),
                 '--dry-run',
                 '--profile', 'smoke',
                 '--state-dir', str(smoke_state),
@@ -895,6 +935,7 @@ class DoctorAndInstallerTests(MacServiceTestBase):
                 '--reader', str(self.reader),
             ],
             cwd=ROOT,
+            env={**self.env, 'PYTHONPATH': os.pathsep.join(filter(None, [self.env.get('PYTHONPATH'), str(ROOT)]))},
             capture_output=True,
             text=True,
             encoding='utf-8',

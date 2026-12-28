@@ -5,3 +5,7 @@
 !cloud/constraints.txt
 !w2f_protocol/
 !w2f_protocol/*.py
+!cloud/console/
+!cloud/console/index.html
+!cloud/console/console.js
+!cloud/console/console.css

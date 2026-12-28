@@ -67,11 +67,17 @@ class StreamCoalescingTest(unittest.TestCase):
                       'sender_map': {'wx_fixture': '测试成员'}}
             store = MirrorStore(config['sqlite_file']);store.initialize(config)
             store.initialize_cursor(1, 0);store.set_control(1, 'running')
-            scans, sent = [], []
+            starts, scans, sent = [], [], []
+            # The interval starts at scan dispatch. SQLite work before the
+            # first page can take a different amount of time in each scan.
+            begin = ScanSchedule.begin
+            def record_start(schedule, now):
+                starts.append(now)
+                return begin(schedule, now)
             def notify(config, wakeup, stopped):
                 while not stopped.wait(.02):wakeup.set()
             def reader(config, cursor, high=None, after=None):
-                scans.append(time.monotonic())
+                scans.append(cursor)
                 if len(scans) == 2:store.set_control(1, 'stopped')
                 time.sleep(.05)  # notifications arriving inside a scan must survive it
                 high = len(scans) * 2
@@ -84,7 +90,8 @@ class StreamCoalescingTest(unittest.TestCase):
                 sent.append(args[args.index('--text') + 1])
                 return {'data': {'message_id': f'om_fixture_{len(sent)}'}}
             recover = mirror.recover_once
-            with patch.object(mirror, 'reader_wakeup_loop', side_effect=notify), \
+            with patch.object(ScanSchedule, 'begin', record_start), \
+                 patch.object(mirror, 'reader_wakeup_loop', side_effect=notify), \
                  patch('agents.group_names.group_name_loop'), patch('agents.manage.profile_list'), \
                  patch.object(mirror, 'recover_once', side_effect=lambda cfg, db: recover(cfg, db, reader)), \
                  patch.object(mirror, 'run_lark', side_effect=send):
@@ -95,8 +102,9 @@ class StreamCoalescingTest(unittest.TestCase):
                     self.assertFalse(worker.is_alive())
                 finally:
                     store.set_control(1, 'stopped');worker.join(3)
-            self.assertEqual(len(scans), 2)
-            self.assertGreaterEqual(scans[1] - scans[0], .6)
+            self.assertEqual(scans, [0, 2])
+            self.assertEqual(len(starts), 2)
+            self.assertGreaterEqual(starts[1], starts[0] + config['source_min_interval'])
             self.assertEqual(sent, [f'测试成员：消息{n}' for n in range(1, 5)])
             self.assertEqual(store.get_cursor(1), 4)
 

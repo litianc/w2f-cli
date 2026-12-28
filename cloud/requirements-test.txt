@@ -4,3 +4,5 @@ httpx>=0.27,<1
 PyYAML>=6,<7
 cryptography>=44,<47
 psutil>=5.9,<8
+# Disposable PostgreSQL binaries for tenant transaction tests on CI and macOS.
+pgserver==0.1.4 ; sys_platform == 'darwin' or (sys_platform == 'linux' and platform_machine == 'x86_64')
