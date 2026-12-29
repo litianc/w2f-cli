@@ -97,13 +97,30 @@ python3 -m pip install -r requirements-voice.txt
 
 ### 2. 接入微信读取器
 
-**macOS**：按微信读取 CLI 的首次接入流程授权，并确认 `reader.sh access-plan` 可读。然后为已安装读取器增加完整分页扩展，将下列路径替换为实际的引擎文件：
+**macOS**：从 [rion-wechat-cli 官方项目](https://github.com/Rion-Wu-tech/wechat-intelligence-hub) 安装，按微信读取 CLI 的首次接入流程授权，并确认 `reader.sh access-plan` 可读。然后为已安装读取器增加完整分页扩展，将下列路径替换为实际的引擎文件：
 
 ```bash
 python3 scripts/install_reader_sync.py /实际路径/rion_wechat_reader.py
 ```
 
 脚本保留版本备份，原子安装 `sync-page`、`watch-changes` 与 `voice-resource` 扩展，失败回滚；不修改微信数据库。重新安装读取器后需要重新应用扩展；可通过 `WECHAT_READER` 指定兼容的 CLI 入口。
+
+#### macOS 采集 I/O 自检
+
+停止读取器消费者后再安装扩展。安装脚本验证上游快照类和连接方法的签名，遇到未知版本将拒绝安装。运行以下命令无需微信账号，也不会连接飞书。
+
+```bash
+python3 -m client doctor --check-io
+```
+
+需要单独压测时，安装 QA 依赖后在仓库根目录运行 `python3 -m scripts.stress_snapshot_io --rounds 100000`。它会在临时 SQLCipher 库上以每秒 200 条为目标写入，随机交替三种检查点，统计快照重试耗尽次数，并在停写后额外读取一次核对所有序号。
+
+自检退出码 0 且 `ok=true` 表示合成库通过。检查项包括快照目录所在卷的 APFS 克隆能力、读取未合并的 WAL、关闭后数据库字节不变、无共享内存文件及清理成功。`residue` 是启动前发现的快照目录数量，可能包含运行中的读取器。`limited_cache` 表示存在降级缓存。自检仅验证合成库与快照目录同卷，真实源是否跨卷由实际克隆结果决定。Windows 继续使用 WDA，无需运行此检查。
+
+- 默认在 `~/Library/Caches/w2f/snap.noindex` 按 DB、WAL 顺序从只读文件描述符克隆，不复制源共享内存文件。可通过 `W2F_SNAPSHOT_DIR` 指定同卷私有目录（0700）。WAL 缺失、空文件和完整头分别校验，短头、替换或代际变化触发有限重试，失败时保留游标。仅克隆件以读写方式打开以建立独占内存索引，禁用自动与关闭检查点，开启内存临时存储及只读查询。缺少关闭检查点控制能力时中止读取。
+- 跨卷或不支持克隆时提示 `snapshot_limited`。私有目录下的 `limited/` 会保留按源文件区分的基座和 WAL 缓存。基座变化时重建，前缀一致才追加 WAL，每个分片两次复制至少间隔 60 秒。默认合计每日 2 GB，预算不足时按 1、5、15 分钟退避。可将快照目录移至源库所在的 APFS 卷，停止读取器后再清理旧缓存。
+- 常驻采集、连续 relay 及本地 Worker 按 Rion 配置中的分片和 WAL 文件属性判断是否需重读，静默时最多每 5 分钟复核一次（受轮询周期限制）。待投、分页、撤销及失败恢复仍按原流程处理。分片按实际表结构筛选，多个相关分片变化时先确定上界再复读，保持 `ordered_sync_v1`。服务状态在进度变化、错误切换、启停和 15 分钟检查点保存，Worker 使用进程锁判活，采集库保持 WAL 和 FULL。
+- 克隆仍有文件系统元数据开销。自检只验证逻辑回写，整机实际写入量需要独立对照测量。
 
 **Windows**：安装并登录桌面版微信（4.x），保持 [WeChatDataAnalysis](https://github.com/LifeArchiveProject/WeChatDataAnalysis) 运行（本地 API 默认 `http://localhost:10392`，首次使用需在其界面内完成密钥提取与数据库解密）。然后生成适配层垫片并在运行配置中登记：
 

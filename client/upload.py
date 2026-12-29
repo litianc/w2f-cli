@@ -153,6 +153,9 @@ class Uploader:
         except ProtocolError:
             raise CollectionError('invalid_receipt', '云端恢复代次无效；保留本地数据') from None
         with self.collector.database() as db:
+            config = dict(db.execute('SELECT key,value FROM metadata'))
+            if config.get('cloud_generation') == generation and not config.get('recovery_required'):
+                return
             db.execute('BEGIN IMMEDIATE')
             config = dict(db.execute('SELECT key,value FROM metadata'))
             changed = bool(config.get('cloud_generation') and config['cloud_generation'] != generation)
@@ -390,6 +393,10 @@ class Uploader:
         cutoff = self.clock() - RETENTION_SECONDS
         stale_files = []
         with self.collector.database() as db:
+            if db.execute("SELECT value FROM metadata WHERE key='recovery_required'").fetchone():
+                raise CollectionError('recovery_required', '本地数据等待核对')
+            if not db.execute('SELECT 1 FROM outbox WHERE acknowledged_at<=? AND quarantined=0 LIMIT 1', (cutoff,)).fetchone():
+                return dict(deleted_count=0)
             db.execute('BEGIN IMMEDIATE')
             if db.execute("SELECT value FROM metadata WHERE key='recovery_required'").fetchone():
                 raise CollectionError('recovery_required', '本地数据等待核对')

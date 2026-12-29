@@ -3,6 +3,11 @@
 Installed next to rion_wechat_reader.py by scripts/install_reader_sync.py.
 No keys, credentials or machine-specific configuration are shipped here.
 """
+if __package__:
+    from .shard_hints import Hints
+else:
+    from shard_hints import Hints
+
 import sys
 import json
 import time
@@ -56,20 +61,55 @@ def connection(db, source):
 def read_page(reader, db, args):
     username = reader.resolve_username(db, args.talker)
     table = reader.message_table(username)
-    latest, anchor_exists, found = 0, args.after_local_id == 0, False
+    hints = Hints(db, table)
+    sources = [path for path in db.message_dbs if not hints.excluded(path)]
+    related = []
+    high = args.through_local_id
+    latest, result, anchor_exists = _scan(reader, db, args, username, table, sources, hints, related, high)
+    if not related:
+        raise reader.ReaderError('源群消息表不存在，不能把不可读当作没有新消息', 'source_missing')
+    if high is None:
+        high = latest
+    # Never publish rows from an interleaved first pass. Freeze T before
+    # reopening *any* shard, and validate the anchor again on the final pass.
+    if len(related) > 1 and sum(hints.changed(p) for p in related) >= 2:
+        latest, result, anchor_exists = _scan(reader, db, args, username, table, related, hints, None, high)
+    limit = max(1, min(500, args.limit))
+    if latest < args.after_local_id or high > latest or not anchor_exists:
+        raise reader.ReaderError('源游标锚点缺失或历史被重置；保留游标，需检查本机历史', 'source_gap')
+    ordered = sorted(result.values(), key=lambda r: (int(r.get('create_time') or 0), int(r['local_id'])))
+    rows = ordered[:limit]
+    if rows:
+        contacts = db.contact_index()
+        for item in rows:
+            item['chat'] = contacts.get(username, {}).get('display_name') or username
+            item['sender'] = contacts.get(item['sender_wxid'], {}).get('display_name') or item['sender_wxid']
+    if any(hints.changed(path) for path in db.message_dbs if path not in related):
+        raise reader.ReaderError('分片结构发生变化，请重试', 'snapshot_unstable')
+    hints.commit(db, table)
+    return {'contract': 'ordered_sync_v1', 'messages': rows, 'through_local_id': high,
+            'has_more': len(ordered) > limit,
+            'next': {'time': int(rows[-1].get('create_time') or 0), 'local_id': int(rows[-1]['local_id'])} if rows else None}
+
+
+def _scan(reader, db, args, username, table, sources, hints, related, ceiling):
+    latest, anchor_exists = 0, args.after_local_id == 0
     limit = max(1, min(500, args.limit))
     result = {}
-    # Snapshot each shard once. Empty polls need neither contact snapshots nor
-    # sender dictionaries. No cached source contents can hide new messages.
-    for source in db.message_dbs:
+    for source in sources:
         with connection(db, source) as conn:
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                if related is None:
+                    raise reader.ReaderError('源分片发生变化', 'source_gap')
+                hints.record(source, False)
                 continue
-            found = True
+            if related is not None:
+                hints.record(source, True)
+                related.append(source)
             shard_high = int(conn.execute(f'SELECT MAX(local_id) FROM "{table}"').fetchone()[0] or 0)
             latest = max(latest,shard_high)
             anchor_exists |= bool(conn.execute(f'SELECT 1 FROM "{table}" WHERE local_id=?', (args.after_local_id,)).fetchone())
-            high = shard_high if args.through_local_id is None else args.through_local_id
+            high = shard_high if ceiling is None else ceiling
             clauses, params = ['local_id > ?', 'local_id <= ?'], [args.after_local_id, high]
             if args.page_after_time is not None:
                 clauses.append('(create_time > ? OR (create_time = ? AND local_id > ?))')
@@ -96,21 +136,7 @@ def read_page(reader, db, args):
                         from forward_records import parse_record
                     item["forward_items"] = parse_record(str(content))
                 result[local_id] = item
-    if not found:
-        raise reader.ReaderError('源群消息表不存在，不能把不可读当作没有新消息', 'source_missing')
-    high = latest if args.through_local_id is None else args.through_local_id
-    if latest < args.after_local_id or high > latest or not anchor_exists:
-        raise reader.ReaderError('源游标锚点缺失或历史被重置；保留游标，需检查本机历史', 'source_gap')
-    ordered = sorted(result.values(), key=lambda r: (int(r.get('create_time') or 0), int(r['local_id'])))
-    rows = ordered[:limit]
-    if rows:
-        contacts = db.contact_index()
-        for item in rows:
-            item['chat'] = contacts.get(username, {}).get('display_name') or username
-            item['sender'] = contacts.get(item['sender_wxid'], {}).get('display_name') or item['sender_wxid']
-    return {'contract': 'ordered_sync_v1', 'messages': rows, 'through_local_id': high,
-            'has_more': len(ordered) > limit,
-            'next': {'time': int(rows[-1].get('create_time') or 0), 'local_id': int(rows[-1]['local_id'])} if rows else None}
+    return latest, result, anchor_exists
 
 
 def source_signature(db):
@@ -119,7 +145,7 @@ def source_signature(db):
     for source in db.message_dbs:
         for path in (Path(source),Path(str(source)+'-wal')):
             try:
-                stat=path.stat();signature.append((str(path),stat.st_ino,stat.st_size,stat.st_mtime_ns))
+                stat=path.stat();signature.append((str(path),stat.st_dev,stat.st_ino,stat.st_size,stat.st_mtime_ns))
             except FileNotFoundError:
                 signature.append((str(path),None))
     return tuple(signature)

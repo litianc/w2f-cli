@@ -743,8 +743,12 @@ def run_resident_loop(
             'stale_lock_recovered': lock.stale_recovered,
         })
 
+        checkpoint = clock()
+        previous_error = None
+        progress = None
         while not event.is_set() and (max_cycles is None or cycles_completed < max_cycles):
             cycle_errors = []
+            collect_status = upload_status = None
             try:
                 collect_status = collector.collect(defer_unsupported=defer_unsupported)
                 last_collect_at = clock()
@@ -814,18 +818,25 @@ def run_resident_loop(
                         current_backoff = min(max_backoff, interval * (2 ** min(consecutive_errors, 10)))
 
             cycles_completed += 1
-            _update_service_state(
-                norm_service,
-                last_cycle_at=clock(),
-                last_collect_at=last_collect_at,
-                last_upload_at=last_upload_at,
-                last_prune_at=last_prune_at or None,
-                consecutive_errors=consecutive_errors,
-                last_error_code=last_error_code,
-                attention_required=attention_required,
-                current_backoff_seconds=current_backoff,
-                cycles_completed=cycles_completed,
-            )
+            cursors = tuple((r.get('id'), r.get('read_cursor'), r.get('error_code'))
+                            for r in (collect_status or {}).get('streams', []))
+            if (previous_error != last_error_code or getattr(collector, 'advanced', False)
+                    or (progress is not None and cursors != progress)
+                    or (upload_status or {}).get('acknowledged_count') or clock() - checkpoint >= 900):
+                checkpoint = clock()
+                _update_service_state(
+                    norm_service,
+                    last_cycle_at=clock(),
+                    last_collect_at=last_collect_at,
+                    last_upload_at=last_upload_at,
+                    last_prune_at=last_prune_at or None,
+                    consecutive_errors=consecutive_errors,
+                    last_error_code=last_error_code,
+                    attention_required=attention_required,
+                    current_backoff_seconds=current_backoff,
+                    cycles_completed=cycles_completed,
+                )
+            previous_error, progress = last_error_code, cursors
 
             if event.is_set() or (max_cycles is not None and cycles_completed >= max_cycles):
                 break
@@ -852,6 +863,13 @@ def run_resident_loop(
                 running_pid=None,
                 last_stopped_at=clock(),
                 last_shutdown_reason=shutdown_reason,
+                last_cycle_at=clock(),
+                cycles_completed=cycles_completed,
+                last_error_code=last_error_code,
+                consecutive_errors=consecutive_errors,
+                last_collect_at=last_collect_at,
+                last_upload_at=last_upload_at,
+                last_prune_at=last_prune_at or None,
                 attention_required=attention_required,
             )
             _append_jsonl(_service_log_path(norm_service), {

@@ -58,7 +58,14 @@ def main():
     relay.add_argument("--rounds", type=int, help="指定持续运行的轮数")
     relay.add_argument("--cleanup-only", action="store_true", help="离线清理到期待投")
     register_mac_subparser(sub)
+    doctor = sub.add_parser('doctor', help='合成库快照自检，无需配置账号')
+    doctor.add_argument('--check-io', action='store_true', required=True)
     a = parser.parse_args()
+    if a.command == 'doctor':
+        from integrations.snapshot_io import doctor as check_io
+        result = check_io()
+        print(json.dumps(result))
+        return 0 if result['ok'] else 1
     if a.command == 'relay':
         if not 1 <= a.media_ttl <= 1800:
             relay.error('--media-ttl 必须是 1 至 1800 的整数')

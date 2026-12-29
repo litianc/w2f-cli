@@ -4,6 +4,8 @@ Usage: python scripts/install_reader_sync.py /path/to/rion_wechat_reader.py
 Stop reader consumers before installation. No WeChat data is modified.
 """
 import argparse
+import ast
+import hashlib
 import os
 import shutil
 import tempfile
@@ -22,9 +24,44 @@ def _atomic_write(path, content):
         Path(name).unlink(missing_ok=True)
 
 
+def bind_snapshot(text, engine):
+    """Pin both upstream blocks. Reject unknown or partly patched readers."""
+    tree = ast.parse(text)
+    blocks = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    if not {'DatabaseSet', 'Snapshot'} & blocks.keys() and engine.name != 'rion_wechat_reader.py':
+        return text  # dispatch-only adapters have no snapshot hook
+    if not {'DatabaseSet', 'Snapshot'} <= blocks.keys():
+        raise RuntimeError('Reader snapshot layout changed')
+    methods = [n for n in blocks['DatabaseSet'].body if isinstance(n, ast.FunctionDef) and n.name == 'connect']
+    if len(methods) != 1 or [ast.unparse(d) for d in methods[0].decorator_list] != ['contextlib.contextmanager']:
+        raise RuntimeError('Reader connect signature changed')
+    old = ast.get_source_segment(text, methods[0])
+    hooks = [
+        ('with Snapshot(source) as snapshot:',
+         'from snapshot_io import configure, provider\n        with provider(source, Snapshot, ReaderError) as snapshot:'),
+        ('snapshot.resolve().as_uri() + "?mode=ro"',
+         'snapshot.resolve().as_uri() + ("?mode=rw" if sys.platform == "darwin" else "?mode=ro")'),
+        ('conn.execute("PRAGMA query_only=ON")',
+         'configure(conn) if sys.platform == "darwin" else conn.execute("PRAGMA query_only=ON")'),
+    ]
+    original = old
+    for before, after in hooks:
+        original = original.replace(after, before)
+    patched = original
+    for before, after in hooks:
+        patched = patched.replace(before, after)
+    def digest(code):
+        return hashlib.sha256(code.encode()).hexdigest()
+    if (old not in (original, patched) or text.count(old) != 1
+            or digest(ast.get_source_segment(text, blocks['Snapshot'])) != '77f85de5091ff24c725e71effb3865559c606e0bb6f5ddb1fe629bdc3f31218e'
+            or digest(original) != 'dc46c50577c119b64fc485081fe1efd1644e814380d6be31f9b638f3332d6041'):
+        raise RuntimeError('Reader snapshot signature changed; review before installing')
+    return text.replace(old, patched)
+
+
 def install(engine):
     engine = Path(engine).expanduser()
-    text = engine.read_text(encoding='utf-8')
+    text = bind_snapshot(engine.read_text(encoding='utf-8'), engine)
     if 'from reader_sync import read_page' not in text:
         replacements = {
             '    sub = parser.add_subparsers(dest="command", required=True)':
@@ -59,7 +96,7 @@ def install(engine):
             text=text.replace(old,f'            elif command == "{command}":\n'+body+old)
     compile(text,str(engine),'exec')
     sources=Path(__file__).resolve().parents[1]/'integrations'
-    changes={engine.parent/name:(sources/name).read_bytes() for name in ('reader_sync.py','forward_records.py','reader_voice.py','reader_images.py','reader_forward.py','reader_files.py','file_messages.py')}
+    changes={engine.parent/name:(sources/name).read_bytes() for name in ('snapshot_io.py','poll_guard.py','shard_hints.py','reader_sync.py','forward_records.py','reader_voice.py','reader_images.py','reader_forward.py','reader_files.py','file_messages.py')}
     changes[engine]=text.encode('utf-8')
     changes={path:data for path,data in changes.items() if not path.exists() or path.read_bytes()!=data}
     if not changes:return
