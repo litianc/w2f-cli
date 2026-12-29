@@ -97,8 +97,7 @@ def _fence(source, db, before, wal, state, target, strict=False):
             raise SnapshotUnstable('wal_epoch_changed')
 
 
-@contextmanager
-def _scratch(root):
+def reap_orphans(root):
     # Remove only abandoned private clones. A live process always owns its PID.
     for path in root.glob('snap-*-*'):
         try:
@@ -108,8 +107,13 @@ def _scratch(root):
         except ProcessLookupError:
             if not path.is_symlink():
                 shutil.rmtree(path, ignore_errors=True)
-        except (ValueError, PermissionError):
+        except (ValueError, OverflowError, PermissionError):
             pass
+
+
+@contextmanager
+def _scratch(root):
+    reap_orphans(root)
     with tempfile.TemporaryDirectory(dir=root, prefix=f'snap-{os.getpid()}-') as tmp:
         yield Path(tmp) / 'snap.db'
 

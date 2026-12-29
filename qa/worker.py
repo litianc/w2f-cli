@@ -20,6 +20,15 @@ ROOT = Path(__file__).resolve().parents[1]
 PLATFORM_EXCLUSIONS = {
     # fclonefileat and APFS are macOS-specific. The independent protocol and
     # pagination tests in test_poll_io still run on the Windows and Linux jobs.
+    'test_readerd.Darwin.test_shared_snapshot_p0_parity_cache_and_metadata': {'win32', 'linux'},
+    'test_readerd.Darwin.test_uncovered_and_schema_reprobe_cold_anchor': {'win32', 'linux'},
+    'test_readerd.Darwin.test_rotation_redaction_and_fenced_read': {'win32', 'linux'},
+    'test_readerd.Darwin.test_multipage_lease_and_watch_probe': {'win32', 'linux'},
+    'test_readerd.Darwin.test_rebind_and_event_during_probe': {'win32', 'linux'},
+    'test_readerd.Darwin.test_clamp_and_collision': {'win32', 'linux'},
+    'test_readerd.Darwin.test_timeout_and_exception_cleanup': {'win32', 'linux'},
+    'test_readerd.Darwin.test_singleton_and_auth': {'win32', 'linux'},
+    'test_readerd.Darwin.test_rpc_and_real_kqueue': {'win32', 'linux'},
     'test_snapshot_io.Snapshots.test_doctor': {'win32', 'linux'},
     'test_snapshot_io.Snapshots.test_sqlcipher_no_checkpoint_or_shm': {'win32', 'linux'},
     'test_snapshot_io.Snapshots.test_absent_empty_partial_and_retry_exhaustion': {'win32', 'linux'},

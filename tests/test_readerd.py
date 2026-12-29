@@ -1,0 +1,436 @@
+"""Only synthetic raw credentials and disposable databases. Never import a local engine."""
+
+import json
+import os
+import select
+import socket
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+
+import sqlcipher3
+
+from integrations import kqueue_watch, reader_sync, readerd_client
+from integrations.shard_router import ReadError, Request
+from scripts import install_reader_sync
+
+if sys.platform == 'darwin':
+    from integrations import readerd
+
+
+class Protocol(unittest.TestCase):
+    def test_windows_tail_and_reconcile(self):
+        state = kqueue_watch.Epochs(0)
+        for i in range(10):
+            state.dirty(i / 10)
+        self.assertFalse(state.due(0.99))
+        self.assertTrue(state.due(1))
+        state.start()
+        state.dirty(1)
+        self.assertTrue(state.finish(False))
+        for _ in range(4):
+            state.start()
+            self.assertFalse(state.finish(False))
+        self.assertEqual(state.window, (2, 2))
+        state.finish(False)
+        self.assertEqual(state.window, (3, 3))
+        state.finish(True)
+        self.assertEqual(state.window, (0.3, 1))
+        state.large = True
+        self.assertEqual(state.window, (3, 5))
+        wall = state.clock
+        for at in (30, 90, 210, 450):
+            self.assertTrue(state.check(at, wall + at)[0])
+        self.assertEqual(state.interval, 300)
+        self.assertTrue(state.check(451, wall + 480)[2])
+
+    def test_fallback_never_swallows_errors(self):
+        page = {
+            'contract': 'ordered_sync_v1',
+            'messages': [],
+            'next': None,
+            'through_local_id': 0,
+            'has_more': False,
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch('subprocess.run') as run:
+            client = readerd_client.Client(Path(tmp) / 'absent', 'synthetic-cli')
+            run.return_value = NS(returncode=0, stdout=json.dumps({'ok': True, 'data': page}))
+            self.assertEqual(client.page(talker='A'), page)
+            self.assertEqual(run.call_args.args[0], ['synthetic-cli', 'sync-page', '--talker', 'A'])
+            with (
+                patch.object(client, 'connect'),
+                patch.object(client, '_call', return_value={'contracts': []}),
+            ):
+                self.assertEqual(client.batch([{'talker': 'A'}]), [[page]])
+            run.return_value = NS(returncode=1, stdout=b'')
+            with self.assertRaises(readerd_client.RPCError):
+                client.page(talker='A')
+            with (
+                patch.object(client, 'connect'),
+                patch.object(client, '_call', side_effect=readerd_client.RPCError('source_gap')),
+            ):
+                with self.assertRaisesRegex(readerd_client.RPCError, 'source_gap'):
+                    client.page(talker='A')
+            self.assertEqual(run.call_count, 3)
+
+    def test_install_manifest_and_signature(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = Path(tmp) / 'adapter.py'
+            engine.write_text("""def main():
+    sub = parser.add_subparsers(dest="command", required=True)
+    with db:
+        if True:
+            if command == "status":
+                pass
+""")
+            install_reader_sync.install(engine)
+            for name in ('readerd', 'readerd_client', 'kqueue_watch', 'shard_router'):
+                self.assertTrue((engine.parent / (name + '.py')).is_file())
+            tree = install_reader_sync.ast.parse('class DatabaseSet: pass')
+            with self.assertRaises(RuntimeError):
+                install_reader_sync.check_readerd('', tree, tree.body[0])
+
+
+class FakeError(RuntimeError):
+    def __init__(self, message, code):
+        self.code = code
+
+
+@unittest.skipUnless(sys.platform == 'darwin', 'Darwin daemon and APFS')
+class Darwin(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        # Darwin sockaddr_un is limited to 104 bytes in long CI temp roots.
+        cwd = Path.cwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, cwd)
+        self.runtime = Path('r')
+        self.runtime.mkdir(mode=0o700)
+        self.sources = self.root / 'message'
+        self.sources.mkdir()
+        self.first = self.sources / 'a.db'
+        self.config = self.root / 'config'
+        self.keys = self.root / 'key-version'
+        self.config.touch()
+        environment = patch.dict(os.environ, W2F_SNAPSHOT_DIR=str(self.root / 'snap'))
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.keys.touch()
+        self.specs = {}
+        self.lookups = Mock(side_effect=lambda path: self.specs.get(path))
+        self.reader = NS(
+            DatabaseSet=lambda config: NS(
+                config_path=config,
+                keys_path=self.keys,
+                message_dbs=[self.first],
+                self_username='self',
+                contact_index=dict,
+                key_spec_for=self.lookups,
+                validated_key_spec=lambda spec, name: spec,
+            ),
+            sqlcipher_driver=lambda: (sqlcipher3, None),
+            json_safe=lambda x: x,
+            ReaderError=FakeError,
+            resolve_username=lambda db, t: t,
+            message_table=lambda t: 'Msg_' + t,
+            message_projection=lambda conn, t: '*',
+            decode_message_content=lambda item: item['message_content'],
+            visible_message_content=lambda text, *a: text,
+            message_kind=lambda *a: 'text',
+            time_iso=str,
+        )
+        self.writer = self.create(self.first)
+        self.service = readerd.Service(self.reader, self.config, self.runtime)
+        self.page = lambda **kwargs: self.service.dispatch('sync.page', dict(talker='A', **kwargs))
+        self.addCleanup(self.no_clones)
+
+    def no_clones(self):
+        self.assertFalse(list(self.runtime.glob('snap-*-*')))
+
+    def create(self, path, groups='AB'):
+        key = os.urandom(32).hex()
+        self.specs[path] = {'key': key}
+        db = sqlcipher3.connect(str(path), isolation_level=None)
+        self.addCleanup(db.close)
+        db.execute(f"""PRAGMA key="x'{key}'" """)
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute('PRAGMA wal_autocheckpoint=0')
+        db.execute('CREATE TABLE Name2Id(user_name)')
+        db.execute("INSERT INTO Name2Id VALUES('sender')")
+        for t in groups:
+            db.execute(
+                f'CREATE TABLE Msg_{t}(local_id INTEGER PRIMARY KEY,server_id,real_sender_id,create_time,local_type,message_content)'
+            )
+        return db
+
+    def put(self, db, n, t='A', server=None):
+        db.execute(f"INSERT INTO Msg_{t} VALUES(?,?,1,?,1,'synthetic text')", (n, server or n, n // 2))
+
+    def test_shared_snapshot_p0_parity_cache_and_metadata(self):
+        for t in 'AB':
+            for i in range(1, 7):
+                self.put(self.writer, i, t)
+        requests = [{'talker': t, 'limit': 2} for t in 'AB']
+        pages = self.service.dispatch('sync.batch', {'requests': requests})
+        self.assertEqual(self.service.stats['snapshots'], 1)
+        self.assertEqual(self.service.stats['max_probes'], 2)
+        self.assertEqual(self.lookups.call_count, 1)
+        db = self.service.db.db
+        for t, results in zip('AB', pages):
+            args = NS(**vars(Request(t, limit=2)))
+            for page in results:
+                self.assertEqual(page, reader_sync.read_page(self.reader, db, args))
+                args.page_after_time = page['next']['time']
+                args.page_after_local_id = page['next']['local_id']
+                args.through_local_id = page['through_local_id']
+            self.assertEqual([p['has_more'] for p in results], [True, True, False])
+        meta = self.runtime / 'routes.json'
+        before = meta.stat()
+        self.put(self.writer, 7)
+        self.assertEqual(self.page(after_local_id=6)['through_local_id'], 7)
+        self.assertEqual(before.st_mtime_ns, meta.stat().st_mtime_ns)
+        self.assertEqual(self.lookups.call_count, 1)
+        self.keys.write_text('version 2')
+        self.page()
+        self.assertEqual(self.lookups.call_count, 2)
+        for text in [str(self.first), 'synthetic text', self.specs[self.first]['key'], '"A"']:
+            self.assertNotIn(text, meta.read_text())
+        self.assertEqual(stat.S_IMODE(meta.stat().st_mode), 0o600)
+        with self.assertRaisesRegex(ReadError, 'source_gap'):
+            self.page(after_local_id=99)
+
+    def test_uncovered_and_schema_reprobe_cold_anchor(self):
+        self.put(self.writer, 1)
+        second = self.sources / 'biz_unexpected.db'
+        writer = self.create(second, 'C')
+        spec = self.specs.pop(second)
+        with self.assertRaisesRegex(ReadError, 'shard_uncovered'):
+            self.page()
+        self.assertEqual(self.service.router.shards[second].kind, 'UNCOVERED')
+        self.assertEqual(self.service.db.cache.keys(), {self.first})
+        self.specs[second] = {'key': os.urandom(32).hex()}
+        with self.assertRaisesRegex(ReadError, 'shard_uncovered'):
+            self.page()
+        self.specs[second] = spec
+        self.page()
+        self.assertEqual(self.service.router.shards[second].kind, 'EXCLUDED')
+        writer.execute('ALTER TABLE Msg_C RENAME TO Msg_A')
+        self.put(writer, 2)
+        self.assertEqual(self.page(after_local_id=1)['through_local_id'], 2)
+        self.assertEqual(self.service.router.shards[self.first].kind, 'COLD')
+        self.put(writer, 3)
+        n = self.service.stats['snapshots']
+        self.assertEqual(self.page(after_local_id=2)['messages'][0]['local_id'], 3)
+        self.assertEqual(self.service.stats['snapshots'] - n, 1)
+        n = self.service.stats['snapshots']
+        self.page(after_local_id=1)
+        self.assertEqual(self.service.stats['snapshots'] - n, 2)
+        self.put(self.writer, 4)
+        self.assertEqual(self.page(after_local_id=3)['through_local_id'], 4)
+
+    def test_clamp_and_collision(self):
+        self.put(self.writer, 1)
+        other = self.create(self.sources / 'new.db')
+        self.service.sources()
+        db = self.service.db
+        original = db.snapshot_shard
+        opened = []
+
+        @contextmanager
+        def snapshot(path, **opts):
+            opened.append(path)
+            with original(path, **opts) as conn:
+                yield conn
+            if len(opened) == 1:
+                self.put(self.writer, 2)
+                self.put(other, 3)
+            elif len(opened) == 2:
+                self.put(self.writer, 4)
+
+        with patch.object(db, 'snapshot_shard', snapshot):
+            result = self.page(after_local_id=1)
+        self.assertEqual(len(opened), 4)
+        self.assertEqual(result['through_local_id'], 3)
+        self.assertEqual([r['local_id'] for r in result['messages']], [2, 3])
+        self.assertEqual(self.page(after_local_id=3)['messages'][0]['local_id'], 4)
+        self.put(other, 4, server=999)
+        with self.assertRaisesRegex(ReadError, 'source_collision'):
+            self.page(after_local_id=3)
+
+    def test_timeout_and_exception_cleanup(self):
+        self.service.sources()
+        db = self.service.db
+        with self.assertRaisesRegex(ReadError, 'lease_timeout'):
+            with db.snapshot_shard(self.first) as conn:
+                time.sleep(1.1)
+                self.no_clones()
+                conn.execute('SELECT 1')
+        with self.assertRaisesRegex(ReadError, 'source_gap'):
+            with db.snapshot_shard(self.first) as conn:
+                raise ReadError('source_gap')
+        self.no_clones()
+        self.assertTrue(self.service.wal_stats({self.first: (None, (0, 0, 64 * 1024**2 + 1))}))
+        self.assertFalse(self.service.wal_stats({self.first: (None, None)}))
+
+    def test_singleton_and_auth(self):
+        stale = self.runtime / 'snap-99999999-fixture'
+        live = self.runtime / f'snap-{os.getpid()}-fixture'
+        stale.mkdir()
+        live.mkdir()
+        path = self.runtime / 'reader.sock'
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(path))
+        with readerd.singleton(self.runtime):
+            self.assertFalse(path.exists())
+            self.assertFalse(stale.exists())
+            self.assertTrue(live.exists())
+            live.rmdir()
+            with self.assertRaises(BlockingIOError):
+                with readerd.singleton(self.runtime):
+                    self.fail()
+        path.write_text('keep')
+        with self.assertRaises(PermissionError):
+            with readerd.singleton(self.runtime):
+                self.fail()
+        self.assertEqual(path.read_text(), 'keep')
+        with patch.object(readerd, 'peer_uid', return_value=os.getuid() + 1):
+            self.assertFalse(readerd.Server.verify_request(None, None, None))
+
+    def test_rotation_redaction_and_fenced_read(self):
+        self.put(self.writer, 1)
+        self.page()
+        self.writer.close()
+        self.first.rename(self.root / 'saved')
+        replacement = self.create(self.first)
+        self.put(replacement, 2)
+        self.assertEqual(self.page()['through_local_id'], 2)
+        self.assertEqual(self.lookups.call_count, 2)
+        raw = self.specs[self.first]['key']
+        self.config.write_text('rotate')
+        self.lookups.side_effect = RuntimeError(raw)
+        with self.assertRaisesRegex(ReadError, 'shard_uncovered') as err:
+            self.page()
+        self.assertNotIn(raw, str(err.exception))
+        self.assertNotIn(raw, json.dumps(self.service.dispatch('stats.io', {})))
+        self.assertFalse(self.service.dispatch('health', {})['ok'])
+        self.assertNotIn(self.first, self.service.db.cache)
+        for f in self.runtime.rglob('*'):
+            if f.is_file():
+                self.assertNotIn(raw.encode(), f.read_bytes())
+        self.lookups.side_effect = lambda path: self.specs[path]
+        before = self.first.read_bytes()
+        self.service.sources()
+        with self.service.db.snapshot_shard(self.first) as lease:
+            for name, value in (
+                ('locking_mode', 'exclusive'),
+                ('query_only', 1),
+                ('wal_autocheckpoint', 0),
+                ('temp_store', 2),
+            ):
+                self.assertEqual(lease.execute('PRAGMA ' + name).fetchone()[0], value)
+            self.assertFalse(list(self.runtime.rglob('*-shm')))
+            with self.assertRaises(sqlcipher3.DatabaseError):
+                lease.execute('DELETE FROM Msg_A')
+        self.assertEqual(self.first.read_bytes(), before)
+
+    def test_multipage_lease_and_watch_probe(self):
+        sub = self.service.dispatch('watch.subscribe', {'talkers': ['A', 'B']})
+        n = self.service.stats['snapshots']
+        self.put(self.writer, 1)
+        self.put(self.writer, 1, 'B')
+        with patch.object(self.reader, 'decode_message_content', side_effect=AssertionError):
+            self.assertTrue(self.service.notify())
+            self.assertEqual(self.service.stats['snapshots'], n + 1)
+            self.assertTrue(sub.get_nowait())
+            self.assertFalse(self.service.notify())
+            self.assertTrue(sub.empty())
+        with self.assertRaisesRegex(ReadError, 'lease_timeout'):
+            with self.service.db.snapshot_shard(self.first, drain=True) as lease:
+                self.assertLessEqual(lease.deadline - time.monotonic(), 5)
+                time.sleep(5.15)
+                self.no_clones()
+
+    def test_rebind_and_event_during_probe(self):
+        service = self.service
+        watch = kqueue_watch.Watch(service)
+        self.addCleanup(watch.nodes.close)
+        watch.reconcile()
+        self.assertTrue(watch.state.dirty_epoch)
+        watch.state.start()
+        watch.reconcile(rebind=True)
+        self.assertTrue(watch.state.finish(False))
+        service.dispatch('watch.subscribe', {'talkers': ['A']})
+        original = service.notify
+
+        def notify():
+            growth = original()
+            if not growth:
+                self.put(self.writer, 1)
+            else:
+                service.stop.set()
+            return growth
+
+        watch.state.first -= 2
+        with patch.object(service, 'notify', side_effect=notify):
+            timer = threading.Timer(3, service.stop.set)
+            timer.start()
+            try:
+                watch.run()
+            finally:
+                timer.cancel()
+        self.assertTrue(service.stop.is_set())
+        self.assertGreaterEqual(service.stats['tail_scans'], 1)
+        self.assertEqual(watch.state.noise, 0)
+
+    def test_rpc_and_real_kqueue(self):
+        client = readerd_client.Client(self.runtime, cli=self.root / 'disabled-reader')
+        thread = threading.Thread(
+            target=readerd.serve, args=(self.reader, self.config, self.runtime), daemon=True
+        )
+        thread.start()
+        for _ in range(150):
+            if client.path.exists() and stat.S_IMODE(client.path.stat().st_mode) == 0o600:
+                break
+            time.sleep(0.02)
+        try:
+            self.assertEqual(client.call('capabilities'), readerd.CAPABILITIES)
+            self.assertTrue(client.call('health')['ok'])
+            with patch.object(readerd, 'peer_uid', return_value=os.getuid() + 1):
+                with self.assertRaises(OSError):
+                    client.call('health')
+            with self.assertRaisesRegex(readerd_client.RPCError, 'invalid_params'):
+                client.call('sync.page', talker='A', after_local_id=-1)
+            with self.assertRaisesRegex(readerd_client.RPCError, 'method_not_found'):
+                client.call('media.batch')
+            self.assertEqual(client.page(talker='A')['through_local_id'], 0)
+            with client.connect() as channel:
+                self.assertTrue(
+                    client._call(channel, 'watch.subscribe', {'talkers': ['A']})['subscribed']
+                )
+                self.put(self.writer, 1, 'B')
+                self.assertFalse(select.select([channel[0]], [], [], 0.7)[0])
+                self.put(self.writer, 1)
+                self.assertTrue(select.select([channel[0]], [], [], 3)[0])
+                self.assertEqual(json.loads(channel[1].readline())['method'], 'watch.change')
+                new = self.create(self.sources / 'fresh.db')
+                self.put(new, 2)
+                self.assertTrue(select.select([channel[0]], [], [], 3)[0])
+                self.assertEqual(json.loads(channel[1].readline())['method'], 'watch.change')
+            self.assertGreaterEqual(client.call('stats.io')['rebinds'], 2)
+            self.assertEqual(client.batch([{'talker': 'A'}])[0][0]['through_local_id'], 2)
+            with self.assertRaisesRegex(readerd_client.RPCError, 'source_gap'):
+                client.page(talker='A', after_local_id=9)
+        finally:
+            client.call('shutdown')
+            thread.join(4)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(client.path.exists())
