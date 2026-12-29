@@ -915,5 +915,12 @@ class MirrorStore:
             media_failed = db.execute("SELECT COUNT(*) FROM media_jobs m JOIN messages x ON x.id=m.message_id WHERE x.binding_id=? AND m.state IN ('failed','manual','placeholder')", (binding_id,)).fetchone()[0]
             pending = db.execute("SELECT COUNT(*) FROM confirmations WHERE status='pending'").fetchone()[0]
             last = db.execute("SELECT local_id,sender_name,kind,state,updated_at FROM messages WHERE binding_id=? ORDER BY updated_at DESC LIMIT 1", (binding_id,)).fetchone()
+            unknown = db.execute('''SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id
+                                    WHERE m.binding_id=? AND d.state IN ('uncertain','sending') LIMIT 1''',
+                                 (binding_id,)).fetchone() is not None
         alive = self._worker_alive(binding_id, lease)
-        return {"recovery": self.recovery(binding_id), "control": control, "worker": {"alive": alive, "pid": lease.get("pid") if lease else None, "heartbeat_at": lease.get("heartbeat_at") if lease else None, "started_at": lease.get("started_at") if lease else None}, "cursor": self.get_cursor(binding_id), "messages": counts, "media_failures": int(media_failed), "pending_senders": int(pending), "last_message": dict(last) if last else None}
+        recovery = self.recovery(binding_id)
+        delivered = self.get_cursor(binding_id)
+        captured = recovery.get('high') if recovery.get('scan_complete') else delivered
+        return {"captured_cursor": captured, "delivered_cursor": delivered, "delivery_unknown": unknown,
+                "recovery": recovery, "control": control, "worker": {"alive": alive, "pid": lease.get("pid") if lease else None, "heartbeat_at": lease.get("heartbeat_at") if lease else None, "started_at": lease.get("started_at") if lease else None}, "cursor": self.get_cursor(binding_id), "messages": counts, "media_failures": int(media_failed), "pending_senders": int(pending), "last_message": dict(last) if last else None}

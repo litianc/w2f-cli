@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import base64
 import hashlib
+from integrations import readerd_client as rpc, media_stage
 import json
 import os
 from pathlib import Path
@@ -55,6 +57,27 @@ def _max_media_bytes(kind):
     return default_cap
 
 
+def reader_error(exc):
+    code = rpc.safe_code(str(exc))
+    return CollectionError(code, '读取器报告源异常，保留游标')
+
+
+def page_params(config, talker, base, high, anchor):
+    params = dict(talker=talker, after_local_id=base, limit=int(config['page_size']))
+    if high is not None:
+        params.update(through_local_id=high)
+    if anchor:
+        params.update(page_after_time=anchor['time'], page_after_local_id=anchor['local_id'])
+    return params
+
+
+def position(row):
+    anchor = (dict(time=row['page_time'], local_id=row['page_id'])
+              if row['page_id'] is not None else None)
+    base = row['scan_base'] if row['snapshot_high'] is not None else row['read_cursor']
+    return row['talker'], base, row['snapshot_high'], anchor
+
+
 class Collector:
     def __init__(self, state_dir):
         self.poll = PollGuard()
@@ -76,6 +99,8 @@ class Collector:
             supported = {'w2f-client-v040-1', 'w2f-client-v040-2', 'w2f-client-v040-3', 'w2f-client-v040-4'}
             if not marker or marker[0] not in supported:
                 raise CollectionError('state_format', '这不是受支持的采集客户端状态库')
+            if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+                raise CollectionError('state_format', '无法启用可靠队列 WAL')
             db.execute('PRAGMA synchronous=FULL')
             # Serialize additive migrations; old executables reject newer markers.
             if marker[0] == 'w2f-client-v040-1':
@@ -118,6 +143,12 @@ class Collector:
                             PRIMARY KEY(event_id, part_index)
                         )''')
                         db.execute("UPDATE metadata SET value='w2f-client-v040-4' WHERE key='format'")
+            if not any(c[1] == 'delivery_unknown' for c in db.execute('PRAGMA table_info(outbox)')):
+                with db:
+                    db.execute('BEGIN IMMEDIATE')
+                    if not any(c[1] == 'delivery_unknown' for c in db.execute('PRAGMA table_info(outbox)')):
+                        db.execute('ALTER TABLE outbox ADD COLUMN delivery_unknown INTEGER NOT NULL DEFAULT 0')
+                        db.execute('ALTER TABLE streams ADD COLUMN delivered_cursor INTEGER')
             with db:
                 yield db
         finally:
@@ -135,7 +166,8 @@ class Collector:
         os.close(fd)
         db = sqlite3.connect(self.path)
         try:
-            db.execute('PRAGMA journal_mode=WAL')
+            if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+                raise CollectionError('state_format', '无法启用可靠队列 WAL')
             db.execute('PRAGMA synchronous=FULL')
             with db:
                 db.executescript('''
@@ -163,6 +195,15 @@ class Collector:
 
     @staticmethod
     def _page(config, talker, base, high=None, anchor=None):
+        client = rpc.native(config['reader'])
+        if client:
+            try:
+                page = client.page(**page_params(config, talker, base, high, anchor))
+                return Collector._validate(config, talker, base, high, anchor, page)
+            except rpc.Unavailable:
+                pass
+            except rpc.RPCError as exc:
+                raise reader_error(exc) from None
         command = [
             config['reader'], 'sync-page', '--talker', talker,
             '--after-local-id', str(base), '--limit', config['page_size'],
@@ -179,12 +220,17 @@ class Collector:
         if result.returncode or not isinstance(value, dict) or value.get('ok') is not True:
             detail = value.get('error') if isinstance(value, dict) else None
             if isinstance(detail, dict):
+                if detail.get('code') in ('source_gap', 'source_missing', 'source_collision', 'shard_uncovered'):
+                    raise reader_error(detail['code'])
                 if detail.get('code') == 'snapshot_limited':
                     raise CollectionError('snapshot_limited', '跨卷复制限频或预算不足，保留游标，稍后自动探测')
                 if detail.get('code') == 'snapshot_unstable':
                     raise CollectionError('snapshot_unstable', '快照不稳定，保留游标，请运行 doctor --check-io')
             raise CollectionError('reader_unavailable', '读取器报告失败；保留采集位置')
-        page = value.get('data')
+        return Collector._validate(config, talker, base, high, anchor, value.get('data'))
+
+    @staticmethod
+    def _validate(config, talker, base, high, anchor, page):
         if (not isinstance(page, dict) or page.get('contract') != 'ordered_sync_v1'
                 or not integer(page.get('through_local_id')) or not isinstance(page.get('messages'), list)
                 or type(page.get('has_more')) is not bool):
@@ -192,18 +238,27 @@ class Collector:
         upper = page['through_local_id']
         if upper < base or (high is not None and upper != high):
             raise CollectionError('source_changed', '源快照倒退或分页上界变化；需要核对源数据库')
-        previous = anchor['local_id'] if anchor else base
+        previous = (anchor['time'], anchor['local_id']) if anchor else None
+        seen = set()
         if len(page['messages']) > int(config['page_size']):
             raise CollectionError('reader_contract', '读取器返回的消息超过请求页大小')
         for row in page['messages']:
             if (not isinstance(row, dict) or row.get('talker') != talker or not integer(row.get('local_id'))
-                    or not previous < row['local_id'] <= upper or not integer(row.get('create_time'))):
+                    or not base < row['local_id'] <= upper or not integer(row.get('create_time'))):
                 raise CollectionError('reader_contract', '分页源群、消息编号或顺序无效')
-            previous = row['local_id']
-        if page['has_more']:
-            expected = (dict(time=page['messages'][-1]['create_time'], local_id=previous)
-                        if page['messages'] else None)
-            if not expected or page.get('next') != expected:
+            current = (row['create_time'], row['local_id'])
+            if row['local_id'] in seen:
+                raise reader_error('source_collision')
+            if previous is not None and current <= previous:
+                raise CollectionError('reader_contract', '分页锚点未推进')
+            seen.add(row['local_id'])
+            previous = current
+        if not seen and upper > base and anchor is None:
+            raise reader_error('source_gap')
+        if page['has_more'] or page.get('next') is not None:
+            nxt = page.get('next')
+            if (not seen or not isinstance(nxt, dict) or not integer(nxt.get('time'))
+                    or not integer(nxt.get('local_id')) or nxt != dict(time=previous[0], local_id=previous[1])):
                 raise CollectionError('reader_contract', '分页 next 未指向本页末尾消息')
         return page
 
@@ -227,6 +282,10 @@ class Collector:
             return [dict(local_paths=row['local_paths'], thumbnail_only=bool(row.get('thumbnail_only', False)))]
 
         reader = config['reader']
+        if kind in ('image', 'file'):
+            resolved = rpc.lookup(reader, row, kind)
+            if resolved is not None:
+                return resolved['resources']
         talker = str(row['talker'])
         local_id = str(row['local_id'])
         server_id = str(row.get('server_id') or '')
@@ -366,7 +425,7 @@ class Collector:
             return safe_filename(f'{base}{decoded_ext}')
         return cleaned
 
-    def _stage_media_bytes(self, event_id, part_index, data, max_bytes):
+    def _stage_media_bytes(self, event_id, part_index, data, max_bytes, source=None):
         if not data:
             return 'missing', 0, '', b'', ''
         total = len(data)
@@ -377,18 +436,10 @@ class Collector:
         media_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         relpath = f'media/{event_id}-{part_index}.bin'
         target = self.root / relpath
-        tmp = media_dir / f'.stage-{event_id}-{part_index}-{os.urandom(6).hex()}.tmp'
-        sha = hashlib.sha256(data).hexdigest()
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, 'wb') as out:
-                out.write(data)
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(tmp, target)
+            sha = media_stage.decoded(target, data, source)
             return 'pending_upload', total, sha, data[:64], relpath
         except OSError:
-            tmp.unlink(missing_ok=True)
             return 'missing', 0, '', b'', ''
 
     def _stage_media_file(self, event_id, part_index, src_path, max_bytes):
@@ -410,8 +461,8 @@ class Collector:
         total = 0
         head = b''
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, 'wb') as out, src_path.open('rb') as src:
+            media_stage.copy(src_path, tmp, max_bytes)
+            with tmp.open('rb') as src:
                 while True:
                     chunk = src.read(64 * 1024)
                     if not chunk:
@@ -422,9 +473,6 @@ class Collector:
                     if len(head) < 64:
                         head += chunk[:64 - len(head)]
                     sha.update(chunk)
-                    out.write(chunk)
-                out.flush()
-                os.fsync(out.fileno())
             if total <= 0:
                 tmp.unlink(missing_ok=True)
                 return 'missing', 0, '', b'', ''
@@ -484,7 +532,7 @@ class Collector:
                     continue
 
                 status, byte_size, sha256, _, relpath = self._stage_media_bytes(
-                    event_id, 0, decoded_bytes, max_bytes,
+                    event_id, 0, decoded_bytes, max_bytes, src_path,
                 )
                 fname = self._normalize_image_filename(
                     row.get('filename') or cand_name or src_path.name,
@@ -581,7 +629,23 @@ class Collector:
             if transcript:
                 msg['voice_transcript'] = transcript
             else:
-                resources = self._resolve_media_resources(config, row, 'audio')
+                voice = rpc.lookup(config['reader'], row, 'voice')
+                if voice and not voice.get('missing'):
+                    try:
+                        data = base64.b64decode(voice['base64'], validate=True)
+                        ext = voice['extension']
+                        if ext not in ('.amr', '.silk') or not data.startswith((b'#!AMR', b'#!SILK_V3', b'\x02#!SILK_V3')):
+                            raise ValueError
+                    except (ValueError, TypeError, KeyError):
+                        raise CollectionError('reader_contract', '语音返回格式无效') from None
+                    status, size, sha, _, path = self._stage_media_bytes(event_id, 0, data, _max_media_bytes('audio'))
+                    if status != 'pending_upload':
+                        raise CollectionError('local_media_corrupt', '语音暂存失败')
+                    name, content = 'voice' + ext, 'audio/' + ext[1:]
+                    msg['attachments'] = [dict(part_index=0, kind='audio', filename=name, content_type=content,
+                                               byte_size=size, sha256=sha, thumbnail_only=False, status=status, reason='')]
+                    return msg, [(event_id, 0, 'audio', name, content, size, sha, 0, status, '', path)], [self.root / path]
+                resources = [] if voice else self._resolve_media_resources(config, row, 'audio')
                 selected = self._select_local_media(resources, prefer_original=False)
                 if selected:
                     src_path, _, cand_name = selected
@@ -665,7 +729,7 @@ class Collector:
             )
             return dict(db.execute('SELECT * FROM streams WHERE id=?', (stream_id,)).fetchone())
 
-    def _collect_page(self, stream_id, defer_unsupported=False, text_only=False):
+    def _collect_page(self, stream_id, defer_unsupported=False, text_only=False, batch=None):
         staged_files = []
         try:
             with self.database() as db:
@@ -673,10 +737,16 @@ class Collector:
                 config = dict(db.execute('SELECT key,value FROM metadata'))
                 if config.get('recovery_required'):
                     raise CollectionError('recovery_required', '云端恢复代次变化；保留全部本地副本，等待管理员核对')
-                base = stream['scan_base'] if stream['snapshot_high'] is not None else stream['read_cursor']
-                anchor = (dict(time=stream['page_time'], local_id=stream['page_id'])
-                          if stream['page_id'] is not None else None)
-                page = self._page(config, stream['talker'], base, stream['snapshot_high'], anchor)
+                pos = position(stream)
+                _, base, high, anchor = pos
+                if batch and batch[1] and batch[0] == pos:
+                    page = self._validate(config, *pos, batch[1].pop(0))
+                    batch[0] = (stream['talker'], base, page['through_local_id'], page.get('next'))
+                else:
+                    page = self._page(config, *pos)
+                highest = max([stream['read_cursor']] + [r['local_id'] for r in page['messages']])
+                if not page['has_more'] and highest != page['through_local_id']:
+                    raise reader_error('source_gap')
                 if (not page['messages'] and not page['has_more'] and not stream['error_code']
                         and stream['snapshot_high'] is None and page['through_local_id'] == base):
                     return False
@@ -689,23 +759,33 @@ class Collector:
                 if dict(current) != stream or config != dict(db.execute('SELECT key,value FROM metadata')):
                     return True  # discard stale page and re-read from the winner's cursor
                 staged, deferred, media_rows = [], [], []
-                for row in page['messages']:
-                    if is_ordinary_text(row):
-                        payload = json.dumps(row, ensure_ascii=False, separators=(',', ':'))
-                        staged.append((str(uuid.uuid4()), stream_id, row['local_id'], payload, len(payload.encode('utf-8'))))
-                        continue
-                    if defer_unsupported:
-                        raw_payload = json.dumps(row, ensure_ascii=False, separators=(',', ':'))
-                        deferred.append((stream_id, row['local_id'], raw_payload, len(raw_payload.encode('utf-8')), time.time()))
-                        continue
-                    if text_only or type(row.get('local_type')) is not int or row.get('kind_name') not in SUPPORTED_KINDS:
-                        raise CollectionError('unsupported_message', '当前采集模式不支持此消息类型；保留该页等待支持')
-                    event_id = str(uuid.uuid4())
-                    normalized, new_media, new_files = self._normalize_rich_row(config, row, event_id)
-                    staged_files.extend(new_files)
-                    media_rows.extend(new_media)
-                    payload = json.dumps(normalized, ensure_ascii=False, separators=(',', ':'))
-                    staged.append((event_id, stream_id, row['local_id'], payload, len(payload.encode('utf-8'))))
+                requests = []
+                if not (text_only or defer_unsupported) and rpc.native(config['reader']):
+                    for row in page['messages']:
+                        if row.get('kind_name') not in SUPPORTED_KINDS:
+                            continue
+                        kind = classify_event_type(row)
+                        if kind in ('image', 'file', 'voice') and not any(
+                                key in row for key in ('resources', 'local_paths', 'voice_transcript', 'voiceTranscript')):
+                            requests.append(rpc.descriptor(row, kind))
+                with rpc.prefetch(config['reader'], requests):
+                    for row in page['messages']:
+                        if is_ordinary_text(row):
+                            payload = json.dumps(row, ensure_ascii=False, separators=(',', ':'))
+                            staged.append((str(uuid.uuid4()), stream_id, row['local_id'], payload, len(payload.encode('utf-8'))))
+                            continue
+                        if defer_unsupported:
+                            raw_payload = json.dumps(row, ensure_ascii=False, separators=(',', ':'))
+                            deferred.append((stream_id, row['local_id'], raw_payload, len(raw_payload.encode('utf-8')), time.time()))
+                            continue
+                        if text_only or type(row.get('local_type')) is not int or row.get('kind_name') not in SUPPORTED_KINDS:
+                            raise CollectionError('unsupported_message', '当前采集模式不支持此消息类型；保留该页等待支持')
+                        event_id = str(uuid.uuid4())
+                        normalized, new_media, new_files = self._normalize_rich_row(config, row, event_id)
+                        staged_files.extend(new_files)
+                        media_rows.extend(new_media)
+                        payload = json.dumps(normalized, ensure_ascii=False, separators=(',', ':'))
+                        staged.append((event_id, stream_id, row['local_id'], payload, len(payload.encode('utf-8'))))
 
                 used = db.execute('SELECT COALESCE(SUM(payload_bytes),0) FROM outbox WHERE acknowledged_at IS NULL').fetchone()[0]
                 used += db.execute(
@@ -716,6 +796,13 @@ class Collector:
                 if used + sum(row[4] for row in staged) + new_media_bytes + sum(row[3] for row in deferred) > int(config['max_pending_bytes']):
                     raise CollectionError('queue_full', '本地待上传队列已达到容量上限；该页未入队，采集位置保留')
 
+                if anchor:
+                    for row in page['messages']:
+                        key = stream_id, row['local_id']
+                        if db.execute('SELECT 1 FROM outbox WHERE stream_id=? AND local_id=? UNION ALL '
+                                      'SELECT 1 FROM deferred_source WHERE stream_id=? AND local_id=?',
+                                      key + key).fetchone():
+                            raise reader_error('source_collision')
                 db.executemany('INSERT INTO outbox(event_id,stream_id,local_id,payload,payload_bytes) VALUES(?,?,?,?,?)', staged)
                 if media_rows:
                     db.executemany(
@@ -731,21 +818,25 @@ class Collector:
                     after = page['next']
                     db.execute(
                         'UPDATE streams SET read_cursor=?,scan_base=?,snapshot_high=?,page_time=?,page_id=?,error_code=NULL,error=NULL WHERE id=?',
-                        (after['local_id'], base, high, after['time'], after['local_id'], stream_id),
+                        (highest, base, high, after['time'], after['local_id'], stream_id),
                     )
                 else:
                     db.execute(
                         'UPDATE streams SET read_cursor=?,scan_base=NULL,snapshot_high=NULL,page_time=NULL,page_id=NULL,error_code=NULL,error=NULL WHERE id=?',
                         (high, stream_id),
                     )
-                self.advanced = True
-                return page['has_more']
-        except BaseException:
+            staged_files.clear()  # committed files now belong to the outbox
+            self.advanced = True
+            rpc.captured(config['reader'], page['messages'])
+            return page['has_more']
+        except BaseException as exc:
             for p in staged_files:
                 try:
                     p.unlink(missing_ok=True)
                 except OSError:
                     pass
+            if isinstance(exc, rpc.RPCError):
+                raise reader_error(exc) from None
             raise
 
     def collect(self, defer_unsupported=False, talkers=None, text_only=False):
@@ -758,12 +849,27 @@ class Collector:
             streams = [r['id'] for r in rows if talkers is None or r['talker'] in talkers]
         scope = (tuple(streams), defer_unsupported, text_only, config.get('recovery_required'),
                  tuple((r['talker'], r['read_cursor'], r['snapshot_high'], r['error_code']) for r in rows))
+        self.reader = config['reader']
         sample = self.poll.probe(config['reader'], scope)
         if self.poll.quiet(sample):
             return self.status()
+        batches = {}
+        failure = None
+        client = rpc.native(config['reader'])
+        if streams and client and not config.get('recovery_required'):
+            positions = [position(r) for r in rows if r['id'] in streams]
+            try:
+                groups = client.batch([page_params(config, *p) for p in positions])
+                batches = {key: [pos, pages] for key, pos, pages in zip(streams, positions, groups)}
+            except rpc.Unavailable:
+                pass
+            except rpc.RPCError as exc:
+                failure = reader_error(exc)
         for stream_id in streams:
             try:
-                while self._collect_page(stream_id, defer_unsupported, text_only=text_only):
+                if failure:
+                    raise failure
+                while self._collect_page(stream_id, defer_unsupported, text_only=text_only, batch=batches.get(stream_id)):
                     pass
             except CollectionError as exc:
                 with self.database() as db:
@@ -795,6 +901,11 @@ class Collector:
                 'SELECT COUNT(*),COALESCE(SUM(payload_bytes),0) FROM deferred_source'
             ).fetchone()
             streams = [dict(row) for row in db.execute('SELECT * FROM streams ORDER BY rowid')]
+            for stream in streams:
+                stream['captured_cursor'] = position(stream)[1]
+                stream['delivery_unknown'] = bool(db.execute(
+                    'SELECT 1 FROM outbox WHERE stream_id=? AND delivery_unknown=1 LIMIT 1',
+                    (stream['id'],)).fetchone())
         return dict(
             device_id=config['device_id'],
             source_account=config['source_account'],
@@ -809,6 +920,7 @@ class Collector:
             deferred_bytes=deferred_bytes,
             recovery_required=bool(config.get('recovery_required')),
             streams=streams,
+            reader_io=rpc.health(config['reader']),
             upload_implemented=True,
             delivery_implemented=True,
         )

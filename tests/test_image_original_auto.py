@@ -41,14 +41,14 @@ class AutomaticOriginalTest(OriginalRecoveryFixture, unittest.TestCase):
         self.assertLessEqual(self.now, 1005)
         self.assertEqual(self.manager.get('media-failures'), [])
 
-    def test_preview_is_replied_with_original_automatically_after_30_seconds(self):
+    def test_preview_is_replied_with_original_automatically_after_one_second(self):
         mirror.send_row(self.config, self.row, {}, self.store)
         self.assertEqual(self.now, 1005)
         self.assertEqual(self.sent[-1]['dimensions'], (16, 8))
         self.original_available = True
         mirror.retry_media_jobs(self.config, self.store)
         self.assertEqual(len(self.sent), 2)
-        self.now += 30
+        self.now += 1
         mirror.retry_media_jobs(self.config, self.store)
         mirror.retry_media_jobs(self.config, self.store)
         self.assertEqual(len(self.sent), 3)
@@ -56,13 +56,13 @@ class AutomaticOriginalTest(OriginalRecoveryFixture, unittest.TestCase):
         self.assertEqual(self.sent[-1]['args'][:3], ['+messages-reply', '--message-id', 'om_fixture_2'])
         self.assertEqual(self.manager.get('media-failures'), [])
 
-    def test_three_checks_are_spaced_persist_across_restart_and_end_in_manual(self):
+    def test_five_checks_are_spaced_persist_across_restart_and_end_in_manual(self):
         mirror.send_row(self.config, self.row, {}, self.store)
         pending = self.manager.get('media-failures')
         self.assertEqual(len(pending), 1, 'Scheduled original recovery must be visible in the console')
         self.assertTrue(pending[0]['auto_retry'])
-        self.assertEqual(pending[0]['next_attempt_at'], 1035)
-        for count, due in enumerate((1035, 1155, 1755), 1):
+        self.assertEqual(pending[0]['next_attempt_at'], 1006)
+        for count, due in enumerate((1006, 1008, 1013, 1028, 1088), 1):
             self.now = due - 1
             mirror.retry_media_jobs(self.config, MirrorStore(self.store.path))
             self.assertEqual(self.manager.get('media-failures')[0]['attempts'], count - 1)
@@ -70,7 +70,7 @@ class AutomaticOriginalTest(OriginalRecoveryFixture, unittest.TestCase):
             mirror.retry_media_jobs(self.config, MirrorStore(self.store.path))
             job = self.manager.get('media-failures')[0]
             self.assertEqual(job['attempts'], count)
-            self.assertEqual(job['state'], 'manual' if count == 3 else 'pending')
+            self.assertEqual(job['state'], 'manual' if count == 5 else 'pending')
         self.now += 86400
         mirror.retry_media_jobs(self.config, self.store)
         self.assertEqual(len(self.sent), 2)
@@ -141,7 +141,7 @@ class AutomaticOriginalTest(OriginalRecoveryFixture, unittest.TestCase):
         mirror.retry_media_jobs(self.config, MirrorStore(self.store.path))
         current = self.manager.get('media-failures')[0]
         self.assertEqual(current['attempts'], 1)
-        self.assertEqual(current['next_attempt_at'], 1155)
+        self.assertEqual(current['next_attempt_at'], 1037)
 
     def test_pause_during_auto_lookup_does_not_send_or_consume_an_attempt(self):
         self.config['_guard'] = True
@@ -182,12 +182,12 @@ class AutomaticOriginalTest(OriginalRecoveryFixture, unittest.TestCase):
             mirror.retry_media_jobs(self.config, self.store)
         job = self.manager.get('media-failures')[0]
         self.assertEqual(job['attempts'], 0)
-        self.assertEqual(job['next_attempt_at'], 1035)
+        self.assertEqual(job['next_attempt_at'], 1006)
         self.assertEqual(len(self.sent), 2)
 
-    def test_three_missing_original_checks_still_allow_manual_recovery(self):
+    def test_five_missing_original_checks_still_allow_manual_recovery(self):
         mirror.send_row(self.config, self.row, {}, self.store)
-        for due in (1035, 1155, 1755):
+        for due in (1006, 1008, 1013, 1028, 1088):
             self.now = due
             mirror.retry_media_jobs(self.config, self.store)
         job = self.manager.get('media-failures')[0]

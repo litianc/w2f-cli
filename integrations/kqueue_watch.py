@@ -11,12 +11,26 @@ else:
     from poll_guard import fingerprint
 
 
+# quiet, maximum, noise cap, active and idle reconciliation intervals
+PROFILES = {
+    'balanced': (.3, 1, 3, 30, 300),
+    'eco': (1, 3, 10, 300, 300),
+    'fast': (.2, .5, 3, 30, 30),
+}
+
+
 class Epochs:
-    def __init__(self, now):
+    def __init__(self, now, profile_mode='balanced', interval=None):
+        quiet, maximum, self.cap, self.active, self.idle = PROFILES[profile_mode]
+        self.normal = quiet, maximum
+        if interval is not None:
+            if not 0 < interval <= 86400:
+                raise ValueError('invalid_interval')
+            self.active = self.idle = interval
         self.dirty_epoch = self.scan_epoch = self.noise = 0
         self.first = self.last = None
         self.large = False
-        self.interval = 30
+        self.interval = self.active
         self.reconcile = now + self.interval
         self.guard = now + 2
         self.clock = time.time() - now
@@ -26,17 +40,19 @@ class Epochs:
             self.first = now
         self.last = now
         self.dirty_epoch += 1
-        self.interval = 30
-        self.reconcile = min(self.reconcile, now + 30)
+        self.interval = self.active
+        self.reconcile = min(self.reconcile, now + self.active)
 
     @property
     def window(self):
         if self.large:
+            if self.noise >= 5 and self.cap > 5:
+                return self.cap, self.cap
             return 3, 5
         if self.noise >= 5:
-            seconds = min(3, self.noise - 3)
+            seconds = self.cap if self.cap > 3 else min(self.cap, self.noise - 3)
             return seconds, seconds
-        return 0.3, 1
+        return self.normal
 
     def due(self, now):
         quiet, maximum = self.window
@@ -60,14 +76,14 @@ class Epochs:
         full = woke or now >= self.reconcile
         active = now >= self.guard and self.last_event_recent(now)
         if full:
-            self.interval = min(300, self.interval * 2)
+            self.interval = min(self.idle, self.interval * 2)
             self.reconcile = now + self.interval
         if full or active:
             self.guard = now + 2
         return full, active, woke
 
     def last_event_recent(self, now):
-        return self.interval == 30 and now < self.reconcile
+        return self.interval == self.active and now < self.reconcile
 
 
 class VNodes:
@@ -130,7 +146,8 @@ class Watch:
     def __init__(self, service):
         self.service = service
         self.stats = service.stats
-        self.state = Epochs(time.monotonic())
+        self.state = Epochs(time.monotonic(), getattr(service, 'profile_mode', 'balanced'),
+                            getattr(service, 'interval', None))
         self.nodes = VNodes()
         self.sample = {}
         self.version = None
@@ -202,6 +219,7 @@ class Watch:
                         growth = self.service.notify()
                         if growth is None:
                             break
+                        self.stats['watch_scans'] = self.stats.get('watch_scans', 0) + 1
                         if not growth:
                             self.stats['noise_filtered'] += 1
                         # Drain kernel events queued while the scan held the lock.

@@ -54,6 +54,7 @@ def main():
     pairing.register(sub)
     relay = sub.add_parser("relay", help="按 v0.5 白名单同步增量文本、图片及文件，默认单轮")
     relay.add_argument("--media-ttl", type=int, default=1800, help="新媒体待补期限，1 至 1800 秒")
+    relay.add_argument("--profile-mode", choices=('balanced','eco','fast'), default='balanced')
     relay.add_argument("--interval", type=int, help="持续运行的轮间秒数")
     relay.add_argument("--rounds", type=int, help="指定持续运行的轮数")
     relay.add_argument("--cleanup-only", action="store_true", help="离线清理到期待投")
@@ -62,7 +63,7 @@ def main():
     doctor.add_argument('--check-io', action='store_true', required=True)
     a = parser.parse_args()
     if a.command == 'doctor':
-        from integrations.snapshot_io import doctor as check_io
+        from integrations.doctor_io import check_io
         result = check_io()
         print(json.dumps(result))
         return 0 if result['ok'] else 1

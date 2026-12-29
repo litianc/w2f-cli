@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
+from integrations import readerd_client as rpc, media_stage
 from w2f_protocol.text import split_text, attributed_text
 
 if sys.platform == 'win32':
@@ -556,23 +557,32 @@ def reader_media_result(row: dict[str, Any], *, preview_only: bool = False, forc
         if remaining <= 0:
             raise subprocess.TimeoutExpired(command, 0)
         return min(45, remaining)
-    try:
-        proc = subprocess.run(cmd, cwd=ROOT, text=True, encoding="utf-8", capture_output=True, timeout=lookup_timeout(cmd))
-        if proc.returncode == 2 and "--include-local-paths" in proc.stderr and "expected one argument" in proc.stderr:
-            # Older WDA adapters require the explicit value. Keep deployed
-            # Windows readers working until they are updated.
-            legacy = list(cmd)
-            legacy.insert(legacy.index("--include-local-paths") + 1, "true")
-            proc = subprocess.run(legacy, cwd=ROOT, text=True, encoding="utf-8", capture_output=True, timeout=lookup_timeout(legacy))
-        if proc.returncode:
+    kind = row.get('kind_name')
+    direct = None
+    if kind in ('image', 'voice', 'audio'):
+        direct = rpc.lookup(cmd[0], row, 'voice' if kind == 'audio' else kind, timeout=lookup_timeout(cmd))
+    if direct is not None:
+        payload = direct
+        if kind in ('voice', 'audio'):
+            row['_voice'] = direct
+    else:
+        try:
+            proc = subprocess.run(cmd, cwd=ROOT, text=True, encoding="utf-8", capture_output=True, timeout=lookup_timeout(cmd))
+            if proc.returncode == 2 and "--include-local-paths" in proc.stderr and "expected one argument" in proc.stderr:
+                # Older WDA adapters require the explicit value. Keep deployed
+                # Windows readers working until they are updated.
+                legacy = list(cmd)
+                legacy.insert(legacy.index("--include-local-paths") + 1, "true")
+                proc = subprocess.run(legacy, cwd=ROOT, text=True, encoding="utf-8", capture_output=True, timeout=lookup_timeout(legacy))
+            if proc.returncode:
+                return [], False
+            payload = json.loads(proc.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             return [], False
-        payload = json.loads(proc.stdout)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return [], False
     resources = list(payload.get('data', payload).get('resources', []))
     available = [r for r in resources if any(Path(p).expanduser().is_file() for p in
                  [*(r.get('local_paths') or []), *([r['local_path']] if r.get('local_path') else [])])]
-    if (row.get('kind_name') == 'image' and row.get('create_time') and
+    if (direct is None and row.get('kind_name') == 'image' and row.get('create_time') and
         (force_image_lookup or not any(not r.get('thumbnail_only') for r in available)
          or (preview_only and not any(r.get('thumbnail_only') for r in available)))):
         command = [str(WECHAT_READER), 'image-resource', '--talker', talker,
@@ -678,10 +688,14 @@ def stage_voice_resource(row, media_dir, namespace):
             '--server-id',str(int(row.get('server_id') or 0)),
             '--create-time',str(int(row['create_time']))]
     try:
-        result = subprocess.run(args,cwd=ROOT,capture_output=True,text=True,encoding='utf-8',timeout=45)
-        if result.returncode:
-            return None
-        value = json.loads(result.stdout).get('data',{})
+        value = row.pop('_voice', None)
+        if value is None:
+            value = rpc.lookup(args[0], row, 'voice')
+        if value is None:
+            result = subprocess.run(args,cwd=ROOT,capture_output=True,text=True,encoding='utf-8',timeout=45)
+            if result.returncode:
+                return None
+            value = json.loads(result.stdout).get('data',{})
         if value.get('contract')!='voice_resource_v1' or value.get('talker')!=talker or int(value.get('local_id',-1))!=int(row['local_id']):
             return None
         if value.get('extension') not in {'.silk','.amr'} or len(value.get('base64',''))>24*1024*1024:
@@ -691,10 +705,7 @@ def stage_voice_resource(row, media_dir, namespace):
             return None
         media_dir.mkdir(parents=True,exist_ok=True)
         path = media_dir / f"{namespace}-{int(row['local_id'])}{value['extension']}"
-        fd = os.open(path,os.O_WRONLY|os.O_CREAT|os.O_TRUNC|getattr(os,'O_NOFOLLOW',0),0o600)
-        with os.fdopen(fd,'wb') as handle:
-            if hasattr(os,'fchmod'):os.fchmod(handle.fileno(),0o600)
-            handle.write(data)
+        media_stage.decoded(path, data)
         return str(path)
     except (OSError,ValueError,subprocess.TimeoutExpired):
         return None
@@ -713,6 +724,11 @@ def stage_media(row: dict[str, Any], kind: str) -> tuple[str | None, bool]:
             from agents.file_messages import stage_file
             return stage_file(sys.modules[__name__], row)
     original_deadline = row.get('_image_lookup_deadline') if kind == 'image' else None
+    if kind in ('voice', 'audio') and rpc.native(WECHAT_READER):
+        value = rpc.lookup(WECHAT_READER, row, 'voice')
+        if value is not None:
+            media_dir = Path(row.get('media_dir') or MEDIA_DIR)
+            return stage_voice_resource(dict(row, _voice=value), media_dir, str(row.get('binding_id', 1))), False
     local_candidates, thumbnail_only = reader_media_result(row)
     # Grace checks already have a validated preview. Only consider explicit
     # originals here; a fresh cache scan or URL download extends that wait.
@@ -752,7 +768,7 @@ def stage_media(row: dict[str, Any], kind: str) -> tuple[str | None, bool]:
                         raise CliError('decode_failed: 无法解码本机图片资源')
                     path = next((media_dir / f"{namespace}-{local_id}{ext}" for ext in (".png",".jpg",".gif",".webp") if (media_dir / f"{namespace}-{local_id}{ext}").is_file()), path)
                 else:
-                    shutil.copy2(source_path, path)
+                    media_stage.copy(source_path, path)
                 if thumbnail_only:
                     row['_image_quality_reason'] = str(last_error).split(':', 1)[0] if last_error else 'original_unavailable'
                 return str(path), thumbnail_only
@@ -945,7 +961,7 @@ def decode_wechat_dat(source: Path, destination: Path, *, allow_macos_derivation
             extension = {'JPEG': '.jpg', 'PNG': '.png', 'GIF': '.gif', 'WEBP': '.webp'}.get(image.format)
         if not extension:
             return False
-        destination.with_suffix(extension).write_bytes(decoded)
+        media_stage.decoded(destination.with_suffix(extension), decoded, source)
         return True
     except ImageResourceError as exc:
         raise CliError(str(exc)) from None
@@ -1213,6 +1229,16 @@ def video_cover(path):
 
 def source_page(config, cursor, high=None, after=None):
     args=[str(config.get('wechat_reader') or WECHAT_READER),'sync-page','--talker',config['wechat_talker'],'--after-local-id',str(cursor),'--limit',str(config.get('page_size',100))]
+    client = rpc.native(args[0])
+    if client:
+        params = dict(talker=config['wechat_talker'], after_local_id=cursor,
+                      limit=int(config.get('page_size', 100)), through_local_id=high)
+        if after:
+            params.update(page_after_time=after['time'], page_after_local_id=after['local_id'])
+        try:
+            return client.page(**params)
+        except rpc.Unavailable:
+            pass
     if high is not None: args+=['--through-local-id',str(high)]
     if after: args+=['--page-after-time',str(after['time']),'--page-after-local-id',str(after['local_id'])]
     try:
@@ -1221,7 +1247,8 @@ def source_page(config, cursor, high=None, after=None):
     except (OSError,subprocess.TimeoutExpired,ValueError):
         raise RuntimeError('微信读取失败，请检查 CLI 和 sync-page 扩展') from None
     if proc.returncode or value.get('ok') is False:
-        raise RuntimeError(safe_error(value.get('error',{})))
+        detail = value.get('error')
+        raise RuntimeError(rpc.safe_code(detail.get('code') if isinstance(detail, dict) else None))
     data=value.get('data',{})
     if data.get('contract')!='ordered_sync_v1':
         raise RuntimeError('读取器缺少完整分页契约，保留游标并停止补发')
@@ -1247,6 +1274,8 @@ def recover_once(config,store,reader=source_page):
             check_control(config,store)
             page=reader(config,base,high,after)
             if page.get('contract')!='ordered_sync_v1': raise RuntimeError('无完整分页契约')
+            if high is not None and page['through_local_id'] != high:
+                raise RuntimeError('source_gap')
             high=int(page['through_local_id'])
             rows=page['messages']
             if high < base or (page['has_more'] and (not rows or page.get('next')==after)):
@@ -1254,23 +1283,54 @@ def recover_once(config,store,reader=source_page):
             if (not rows and high == base and not page['has_more'] and state.get('phase') == 'idle'
                     and not state.get('error') and state.get('high') is None and not store.pending_messages(bid)):
                 return 0
+            previous = (after['time'], after['local_id']) if after else None
+            if not rows and high > base and not after:
+                raise RuntimeError('source_gap')
             for row in rows:
+                key = row['create_time'], row['local_id']
+                if previous is not None and key <= previous:
+                    raise RuntimeError('source_gap')
+                previous = key
                 if row.get('talker')!=config['wechat_talker'] or not base < int(row['local_id']) <= high:
                     raise RuntimeError('分页源群或消息范围不匹配')
+                existing = store.message(message_key(row), bid)
+                if existing and str(existing['server_id']) != str(row.get('server_id') or ''):
+                    raise RuntimeError('source_collision')
                 store.upsert_message(message_key(row),row,row.get('kind_name','text'),binding_id=bid,source_account=config.get('source_account','default'))
+            if page['has_more'] and page.get('next') != dict(time=previous[0], local_id=previous[1]):
+                raise RuntimeError('source_gap')
             after=page.get('next') or after
             # Persist pagination only after every row in this page is durable.
             store.update_recovery(bid,phase='scanning',high=high,after=after,scan_complete=not page['has_more'],remaining=len(store.pending_messages(bid)),last_scan_at=time.time(),error=None)
+            rpc.captured(config.get('wechat_reader') or WECHAT_READER, rows)
             if not page['has_more']: break
     pending=store.pending_messages(bid)
     store.update_recovery(bid,phase='catching_up' if pending else 'idle',remaining=len(pending))
     delivered=0
-    for item in pending:
-        check_control(config,store)
-        row=json.loads(item['payload_json'])
-        send_row(config,row,{},store)
-        delivered+=1
-        store.update_recovery(bid,phase='catching_up',remaining=len(pending)-delivered,last_delivery_at=time.time())
+    from integrations.forward_records import walk_records
+    from agents.file_messages import pending_options
+    from integrations.file_messages import file_share
+    cli = config.get('wechat_reader') or WECHAT_READER
+    for offset in range(0, len(pending), 32):
+        batch = [json.loads(item['payload_json']) for item in pending[offset:offset + 32]]
+        requests = []
+        if rpc.native(cli):
+            for row in batch:
+                kind = row['kind_name']
+                if kind in ('file', 'app', 'appmsg', 'text') and row.get('create_time') is not None and file_share(row):
+                    requests.append(rpc.descriptor(row, 'file', **pending_options(row)))
+                elif kind in ('image', 'voice') and row.get('create_time') is not None:
+                    requests.append(rpc.descriptor(row, kind))
+                elif kind == 'forward_chat':
+                    requests.extend(rpc.descriptor(row, 'forward', item_path=path)
+                                    for path, part in walk_records(row.get('forward_items') or [])
+                                    if part['kind'] in ('image', 'video'))
+        with rpc.prefetch(cli, requests):
+            for row in batch:
+                check_control(config,store)
+                send_row(config,row,{},store)
+                delivered+=1
+                store.update_recovery(bid,phase='catching_up',remaining=len(pending)-delivered,last_delivery_at=time.time())
     # No cursor can jump over an unsent row. A crash before this commit replays
     # the same interval, whose saved receipts suppress duplicates.
     store.set_cursor(int(high if high is not None else base),bid)
@@ -1293,21 +1353,19 @@ def retry_media_jobs(config,store):
             from agents.image_original import retry_status
             if time.time() < retry_status(store,job)['next_attempt_at']:
                 continue
-        baseline=int(store.setting(f"media_retry_base:{job['id']}",0))
+        from agents.image_original import AUTO_DELAYS, next_attempt_at
+        manual = store.setting(f"media_retry_base:{job['id']}")
+        baseline = int(manual or 0)
+        limit = 3 if manual is not None else len(AUTO_DELAYS) + int(not auto_original.get('active'))
         attempts_this_round=max(0,job['attempts']-baseline)
-        if attempts_this_round >= 3:
-            with store.connect() as db: db.execute("UPDATE media_jobs SET state='manual',error=COALESCE(error,'自动重试已达到 3 次'),updated_at=? WHERE id=?",(time.time(),job['id']))
+        if attempts_this_round >= limit:
+            with store.connect() as db: db.execute("UPDATE media_jobs SET state='manual',error=COALESCE(error,'自动重试已达到上限'),updated_at=? WHERE id=?",(time.time(),job['id']))
             if auto_original.get('active'):
                 from agents.image_original import finish_auto_attempt
                 finish_auto_attempt(store,job['id'])
             continue
         check_control(config,store)
-        # Back off automatically: attempts 1/2 wait 30s/120s; tests and
-        # explicit management retries can bypass this by setting updated_at.
-        delay=(30,120)[min(attempts_this_round,2)-1] if attempts_this_round else 0
-        with store.connect() as db:
-            updated=db.execute('SELECT updated_at FROM media_jobs WHERE id=?',(job['id'],)).fetchone()[0]
-        if not auto_original.get('active') and delay and time.time()-updated < delay:
+        if time.time() < next_attempt_at(store, job):
             continue
         with store.connect() as db:db.execute("UPDATE media_jobs SET state='processing' WHERE id=?",(job['id'],))
         try:
@@ -1321,15 +1379,17 @@ def retry_media_jobs(config,store):
                 send_row({**config,'_retry_media':True,'_retry_media_job_id':job['id']},json.loads(job['payload_json']),{},store)
             with store.connect() as db:
                 current=db.execute('SELECT state,attempts FROM media_jobs WHERE id=?',(job['id'],)).fetchone()
-                if current['state']=='placeholder':
-                    db.execute('UPDATE media_jobs SET state=? WHERE id=?',('manual' if current['attempts']-baseline>=3 else 'pending',job['id']))
+                if current['state'] in ('placeholder', 'pending', 'processing'):
+                    attempts = max(job['attempts'] + 1, current['attempts'])
+                    db.execute('UPDATE media_jobs SET state=?,attempts=?,updated_at=? WHERE id=?',
+                               ('manual' if attempts-baseline >= limit else 'pending', attempts, time.time(), job['id']))
         except ControlChanged:
             with store.connect() as db:db.execute("UPDATE media_jobs SET state='pending' WHERE id=?",(job['id'],))
             raise
         except Exception as exc:
             with store.connect() as db:
                 attempts=max(job['attempts']+1,db.execute('SELECT attempts FROM media_jobs WHERE id=?',(job['id'],)).fetchone()[0])
-                state='manual' if isinstance(exc,DeliveryUncertain) or attempts-baseline >= 3 else 'pending'
+                state='manual' if isinstance(exc,DeliveryUncertain) or attempts-baseline >= limit else 'pending'
                 db.execute("UPDATE media_jobs SET state=?,attempts=?,error=?,updated_at=? WHERE id=?",(state,attempts,safe_error(exc),time.time(),job['id']))
         if auto_original.get('active'):
             from agents.image_original import finish_auto_attempt
@@ -1413,20 +1473,29 @@ def realtime_wakeup_loop(config: dict[str, Any], wakeup: threading.Event, stoppe
 def stream(config, state=None):
     from agents.scan_schedule import ScanSchedule
     from agents.image_original import next_retry_delay
-    schedule=ScanSchedule(config.get('source_min_interval',10),config.get('poll_interval',600))
+    from integrations.queue_wake import QueueWake
+    from integrations.kqueue_watch import PROFILES
+    reader = str(config.get('wechat_reader') or WECHAT_READER)
+    mode = config.get('profile_mode', 'balanced')
+    native = rpc.native(reader)
+    interval = config.get('interval', config.get('poll_interval'))
+    schedule = ScanSchedule(0 if native else config.get('source_min_interval', 10),
+                            interval or (PROFILES[mode][3] if native else 600))
     store=MirrorStore(config['sqlite_file']); store.initialize()
     bid=int(config['binding_id']); token=store.acquire_lease(bid)
     stopped=threading.Event()
-    wakeup=threading.Event()
+    wakeup = QueueWake(store)
+    listener = rpc.Listener(wakeup)
     from integrations.poll_guard import PollGuard
-    guard = PollGuard()
-    reader = str(config.get('wechat_reader') or WECHAT_READER)
+    guard = PollGuard(interval or PROFILES[mode][3])
     previous_failure = None
     from agents.group_names import group_name_loop
     threading.Thread(target=group_name_loop,args=(dict(config),store,stopped),daemon=True).start()
     if config.get('realtime_wakeup'):
         threading.Thread(target=realtime_wakeup_loop,args=(config,wakeup,stopped),daemon=True).start()
-    if str(config.get('reader_wakeup', '')).lower() in {'true', '1', 'yes'}:
+    if native:
+        listener.start(reader, [config['wechat_talker']], mode, interval)
+    elif str(config.get('reader_wakeup', '')).lower() in {'true', '1', 'yes'}:
         threading.Thread(target=reader_wakeup_loop,args=(config,wakeup,stopped),daemon=True).start()
     try:
         media_due=0
@@ -1445,7 +1514,9 @@ def stream(config, state=None):
             if wakeup.is_set():
                 # Clear before the scan; notifications arriving during it must
                 # remain pending. Repeated requests never postpone a deadline.
-                wakeup.clear();schedule.request(time.monotonic())
+                wakeup.clear()
+                guard.last = None
+                schedule.request(time.monotonic())
             if schedule.ready(time.monotonic()):
                 try:
                     schedule.begin(time.monotonic())
@@ -1460,6 +1531,8 @@ def stream(config, state=None):
                         previous_failure = None
                         guard.commit(sample)
                     schedule.finish(time.monotonic(),delivered)
+                    if delivered:
+                        media_due = 0
                 except ControlChanged:
                     schedule.request(time.monotonic());stopped.wait(0.5);continue
                 except Exception as exc:
@@ -1475,18 +1548,20 @@ def stream(config, state=None):
                     check_control(config,store)
                     retry_media_jobs(config,store)
                     expire_failed_media(config,store)
-                    # SQLite-only checks discover manually queued jobs within
-                    # five seconds; media retries never force a source scan.
-                    media_due=time.monotonic()+next_retry_delay(store,bid,5)
+                    media_due = time.monotonic() + next_retry_delay(store, bid)
                 except ControlChanged:
                     stopped.wait(0.5);continue
                 except Exception as exc:
                     print(f'媒体处理暂缓 binding={bid}: {safe_error(exc)}',file=sys.stderr,flush=True)
                     media_due=time.monotonic()+min(60,schedule.poll_interval)
             now=time.monotonic()
-            stopped.wait(max(0,min(0.5,schedule.due_at-now,media_due-now)))
+            if wakeup.wait_change(min(schedule.due_at, media_due) - now):
+                media_due = time.monotonic() + next_retry_delay(store, bid)
     finally:
-        stopped.set();store.release_lease(token,bid)
+        stopped.set()
+        listener.close()
+        wakeup.close()
+        store.release_lease(token,bid)
 
 
 def worker_lock(store,bid):
@@ -1505,8 +1580,14 @@ def main():
     parser.add_argument('--config',type=Path,default=DEFAULT_CONFIG)
     parser.add_argument('--db',type=Path)
     parser.add_argument('--binding-id',type=int,default=1)
+    parser.add_argument('--profile-mode', choices=('balanced','eco','fast'))
+    parser.add_argument('--interval', type=float)
     parser.add_argument('--once',action='store_true',help='Read one source page without sending or advancing cursor')
     args=parser.parse_args();config=runtime_paths(load_json(args.config,{}))
+    if args.profile_mode:
+        config['profile_mode'] = args.profile_mode
+    if args.interval is not None:
+        config['interval'] = args.interval
     # A configured reader path must hold for every process in the chain
     # (manager, spawner, worker) regardless of inherited environment.
     reader_override = str(config.get('wechat_reader') or '').strip()
@@ -1550,7 +1631,10 @@ def main():
             store.set_control(bid,'running',reason='manual start')
             log=Path(config['log_dir'])/f'binding-{bid}.log';log.parent.mkdir(parents=True,exist_ok=True)
             with log.open('a', encoding='utf-8', errors='replace') as out:
-                child=subprocess.Popen([sys.executable,'-m','agents.wechat_feishu_mirror','run','--config',str(args.config.resolve()),'--db',str(store.path.resolve()),'--binding-id',str(bid)],cwd=ROOT,stdout=out,stderr=subprocess.STDOUT,start_new_session=True)
+                options = ['--profile-mode', args.profile_mode] if args.profile_mode else []
+                if args.interval is not None:
+                    options.extend(['--interval', str(args.interval)])
+                child=subprocess.Popen([sys.executable,'-m','agents.wechat_feishu_mirror','run','--config',str(args.config.resolve()),'--db',str(store.path.resolve()),'--binding-id',str(bid),*options],cwd=ROOT,stdout=out,stderr=subprocess.STDOUT,start_new_session=True)
             deadline=time.monotonic()+5
             while time.monotonic()<deadline:
                 if child.poll() is not None: raise RuntimeError('Worker 启动失败，请查看绑定日志')

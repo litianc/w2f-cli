@@ -212,9 +212,18 @@ class Uploader:
             for event in events:
                 receipt = next(r for r in receipts if r['event_id'] == event['event_id'])
                 db.execute(
-                    'UPDATE outbox SET acknowledged_at=COALESCE(acknowledged_at,?),receipt=? WHERE event_id=?',
+                    'UPDATE outbox SET delivery_unknown=0,acknowledged_at=COALESCE(acknowledged_at,?),receipt=? WHERE event_id=?',
                     (now, encode(dict(protocol=VERSION, generation=response['generation'], receipt=receipt)).decode(), event['event_id']),
                 )
+
+            for stream in {e['stream_id'] for e in events}:
+                # Acknowledging a high ID alone proves nothing about later
+                # chronological pages, deferred messages or partial receipts.
+                db.execute('''UPDATE streams SET delivered_cursor=COALESCE(scan_base,read_cursor)
+                              WHERE id=? AND NOT EXISTS (
+                                  SELECT 1 FROM outbox WHERE stream_id=? AND acknowledged_at IS NULL
+                                  UNION ALL SELECT 1 FROM deferred_source WHERE stream_id=?)''',
+                           (stream, stream, stream))
 
     def _upload_media_part(self, config, event_id, part_index, media_row):
         relpath = str(media_row['local_relpath'] or '')
@@ -367,6 +376,11 @@ class Uploader:
                     continue
                 body['events'] = events
                 validate_batch(body)
+                # Mark before the network boundary. A crash or lost ACK must
+                # remain visible after restart, until a matching stored receipt.
+                with self.collector.database() as db:
+                    db.executemany('UPDATE outbox SET delivery_unknown=1 WHERE event_id=? AND acknowledged_at IS NULL',
+                                   [(e['event_id'],) for e in events])
                 response = self._request(config, '/api/v1/events', body)
                 self._process_batch_response(config, events, response, acked)
                 with self.collector.database() as db:

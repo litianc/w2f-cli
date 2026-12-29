@@ -22,6 +22,8 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from integrations import readerd_client as rpc
+from integrations.kqueue_watch import PROFILES
 from client import VERSION
 from client.collector import CollectionError, Collector
 from client.upload import NoRedirect, Uploader, private_json
@@ -495,7 +497,8 @@ def build_launch_agent_plist(
     service_dir: Path | str | None = None,
     python_executable: str | None = None,
     working_dir: Path | str | None = None,
-    interval_seconds: float = 5.0,
+    profile_mode: str = 'balanced',
+    interval_seconds: float | None = None,
     max_backoff_seconds: float = 300.0,
     run_at_load: bool = True,
     defer_unsupported: bool = False,
@@ -511,7 +514,8 @@ def build_launch_agent_plist(
     )
     python_exe = normalize_python_executable(python_executable)
     repo_dir = normalize_abs_no_symlink(working_dir or Path(__file__).resolve().parents[1], code='configuration')
-    if float(interval_seconds) <= 0 or float(max_backoff_seconds) < float(interval_seconds):
+    if profile_mode not in PROFILES or (interval_seconds is not None and
+            (float(interval_seconds) <= 0 or float(max_backoff_seconds) < float(interval_seconds))):
         raise CollectionError('configuration', '轮询间隔必须大于零且最大退避不能小于轮询间隔')
     logs_dir = norm_service / 'logs'
     prog_args = [
@@ -526,11 +530,12 @@ def build_launch_agent_plist(
         valid_profile,
         '--service-dir',
         str(norm_service),
-        '--interval',
-        str(float(interval_seconds)),
+        '--profile-mode', profile_mode,
         '--max-backoff',
         str(float(max_backoff_seconds)),
     ]
+    if interval_seconds is not None:
+        prog_args.extend(['--interval', str(float(interval_seconds))])
     if defer_unsupported:
         prog_args.append('--defer-unsupported')
     if local_only:
@@ -549,6 +554,7 @@ def build_launch_agent_plist(
             'PYTHONUNBUFFERED': '1',
             'PYTHONUTF8': '1',
             'PATH': _build_env_path(python_exe),
+            **{k: os.environ[k] for k in ('W2F_READERD_RUNTIME', 'RION_WECHAT_READER_CONFIG') if k in os.environ},
         },
     }
 
@@ -576,7 +582,10 @@ def _client_summary_from_db(state_dir: Path) -> dict:
         'quarantined_count': status.get('quarantined_count', 0),
         'deferred_count': status.get('deferred_count', 0),
         'recovery_required': bool(status.get('recovery_required')),
+        'reader_io': status.get('reader_io'),
         'stream_count': len(status.get('streams', [])),
+        'progress': [{k: r.get(k) for k in ('id', 'captured_cursor', 'delivered_cursor', 'delivery_unknown')}
+                     for r in status.get('streams', [])],
         'stream_error_codes': [
             {
                 'stream_id': row.get('id'),
@@ -594,7 +603,8 @@ def run_resident_loop(
     *,
     profile: str = 'default',
     service_dir: Path | str | None = None,
-    interval_seconds: float = 5.0,
+    profile_mode: str = 'balanced',
+    interval_seconds: float | None = None,
     max_backoff_seconds: float = 300.0,
     prune_interval_seconds: float = 3600.0,
     defer_unsupported: bool = False,
@@ -616,7 +626,10 @@ def run_resident_loop(
         if service_dir is not None
         else default_service_dir(norm_state)
     )
-    interval = float(interval_seconds)
+    if profile_mode not in PROFILES:
+        raise CollectionError('configuration', '未知采集预设')
+    active, idle = PROFILES[profile_mode][3:]
+    interval = float(active if interval_seconds is None else interval_seconds)
     max_backoff = float(max_backoff_seconds)
     prune_interval = float(prune_interval_seconds)
     if interval <= 0 or max_backoff < interval or prune_interval < 0:
@@ -642,6 +655,8 @@ def run_resident_loop(
         }
 
     collector = collector_factory(norm_state)
+    if isinstance(collector, Collector):
+        collector.poll.interval = interval_seconds or active
     if not collector.path.exists():
         return {
             'ok': False,
@@ -670,6 +685,8 @@ def run_resident_loop(
 
     lock = InstanceLock(norm_state, profile=valid_profile, service_dir=norm_service)
     event = stop_event or threading.Event()
+    wake = threading.Event()
+    listener = rpc.Listener(wake)
     shutdown_signal = {'name': None}
     previous_handlers = {}
 
@@ -679,6 +696,7 @@ def run_resident_loop(
         except ValueError:
             shutdown_signal['name'] = str(signum)
         event.set()
+        wake.set()
 
     def restore_handlers():
         for sig, handler in previous_handlers.items():
@@ -747,11 +765,17 @@ def run_resident_loop(
         previous_error = None
         progress = None
         while not event.is_set() and (max_cycles is None or cycles_completed < max_cycles):
+            if wake.is_set():
+                wake.clear()
+                collector.poll.last = None
             cycle_errors = []
             collect_status = upload_status = None
             try:
                 collect_status = collector.collect(defer_unsupported=defer_unsupported)
                 last_collect_at = clock()
+                if isinstance(collector, Collector) and sleep_fn is None:
+                    talkers = [row['talker'] for row in collect_status['streams']]
+                    listener.start(collector.reader, talkers, profile_mode, interval_seconds)
                 for row in (collect_status or {}).get('streams', []):
                     if row.get('error_code'):
                         cycle_errors.append(row['error_code'])
@@ -800,7 +824,10 @@ def run_resident_loop(
             else:
                 consecutive_errors = 0
                 last_error_code = None
-                current_backoff = interval
+                if interval_seconds is None and listener.client and not getattr(collector, 'advanced', False):
+                    current_backoff = min(idle, current_backoff * 2 if cycles_completed else active)
+                else:
+                    current_backoff = interval
                 if not local_only and not event.is_set() and (clock() - last_prune_at) >= prune_interval:
                     try:
                         uploader.prune()
@@ -843,7 +870,15 @@ def run_resident_loop(
             if sleep_fn is not None:
                 sleep_fn(current_backoff)
             else:
-                event.wait(current_backoff)
+                if listener.client:
+                    deadline = time.monotonic() + current_backoff
+                    while not event.is_set() and not wake.is_set():
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            break
+                        wake.wait(min(left, .5) if stop_event is not None else left)
+                else:
+                    event.wait(current_backoff)
 
         if shutdown_signal['name'] is not None:
             final_status = 'stopped_by_signal'
@@ -857,6 +892,7 @@ def run_resident_loop(
             final_status = 'completed'
             shutdown_reason = 'max_cycles'
     finally:
+        listener.close()
         try:
             _update_service_state(
                 norm_service,
@@ -909,7 +945,8 @@ def install_service(
     plist_dir: Path | str | None = None,
     python_executable: str | None = None,
     working_dir: Path | str | None = None,
-    interval_seconds: float = 5.0,
+    profile_mode: str = 'balanced',
+    interval_seconds: float | None = None,
     max_backoff_seconds: float = 300.0,
     run_at_load: bool = True,
     defer_unsupported: bool = False,
@@ -945,6 +982,7 @@ def install_service(
         service_dir=norm_service,
         python_executable=python_exe,
         working_dir=repo_dir,
+        profile_mode=profile_mode,
         interval_seconds=interval_seconds,
         max_backoff_seconds=max_backoff_seconds,
         run_at_load=run_at_load,
@@ -1878,7 +1916,8 @@ def register_mac_subparser(root_subparsers) -> None:
 
     p_run = mac_sub.add_parser('run', help='在前台或 launchd 下运行单实例采集上传循环')
     add_common(p_run)
-    p_run.add_argument('--interval', type=float, default=5.0)
+    p_run.add_argument('--interval', type=float)
+    p_run.add_argument('--profile-mode', choices=PROFILES, default='balanced')
     p_run.add_argument('--max-backoff', type=float, default=300.0)
     p_run.add_argument('--prune-interval', type=float, default=3600.0)
     p_run.add_argument('--defer-unsupported', action='store_true')
@@ -1890,7 +1929,8 @@ def register_mac_subparser(root_subparsers) -> None:
     add_common(p_install, with_plist=True, with_dry_run=True)
     p_install.add_argument('--python', dest='python_executable', help='指定 venv/Python 绝对路径')
     p_install.add_argument('--working-dir', help='指定仓库工作目录')
-    p_install.add_argument('--interval', type=float, default=5.0)
+    p_install.add_argument('--interval', type=float)
+    p_install.add_argument('--profile-mode', choices=PROFILES, default='balanced')
     p_install.add_argument('--max-backoff', type=float, default=300.0)
     p_install.add_argument('--no-run-at-load', action='store_true')
     p_install.add_argument('--defer-unsupported', action='store_true')
@@ -1957,6 +1997,7 @@ def run_mac_command(args) -> int:
                 state_dir,
                 profile=profile,
                 service_dir=service_dir,
+                profile_mode=args.profile_mode,
                 interval_seconds=args.interval,
                 max_backoff_seconds=args.max_backoff,
                 prune_interval_seconds=args.prune_interval,
@@ -1975,6 +2016,7 @@ def run_mac_command(args) -> int:
                 plist_dir=args.plist_dir,
                 python_executable=args.python_executable,
                 working_dir=args.working_dir,
+                profile_mode=args.profile_mode,
                 interval_seconds=args.interval,
                 max_backoff_seconds=args.max_backoff,
                 run_at_load=not args.no_run_at_load,

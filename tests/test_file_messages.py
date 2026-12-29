@@ -321,14 +321,14 @@ class FileMessageTest(unittest.TestCase):
             mirror.retry_media_jobs(self.config, self.store)
             delay = next_retry_delay(self.store, 1, 600)
             self.assertGreater(delay, 0)
-            self.assertLessEqual(delay, 30)
-            for _ in range(4):
+            self.assertLessEqual(delay, 1)
+            for _ in range(5):
                 with self.store.connect() as db:
                     db.execute('UPDATE media_jobs SET updated_at=0 WHERE id=?', (job['id'],))
                 mirror.retry_media_jobs(self.config, self.store)
         final = self.store.list_media_failures()[0]
         self.assertEqual(final['state'], 'manual')
-        self.assertEqual(final['attempts'], 3)
+        self.assertEqual(final['attempts'], 6)
         self.assertEqual(len(self.sent), 1)
 
     def test_interrupted_pending_file_retry_remains_scheduled(self):

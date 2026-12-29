@@ -13,7 +13,9 @@ import urllib.request
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from integrations import readerd_client as rpc
 from client import pairing
+from client.collector import reader_error
 from client.image_codec import decode_image_bytes
 from w2f_protocol.media import parse_file_metadata
 from w2f_protocol.relay import encode, MESSAGE_ID
@@ -24,6 +26,7 @@ CREATE TABLE IF NOT EXISTS relay_media(
     binding TEXT NOT NULL, event TEXT NOT NULL, expires INTEGER NOT NULL,
     ciphertext BLOB NOT NULL, ready INTEGER NOT NULL DEFAULT 0,
     attempted REAL NOT NULL DEFAULT 0, resume REAL NOT NULL DEFAULT 0,
+    tries INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(binding,event));
 CREATE INDEX IF NOT EXISTS media_next ON relay_media(binding,ready,attempted);
 """
@@ -62,7 +65,7 @@ def stage(db, state, row, item):
     binding, event, expires = item["binding_id"], item["event"], item["media_expires"]
     meta = (parse_file_metadata(row) or {}) if item["media_kind"] == "file" else {}
     server = str(row.get("server_id") or "")
-    job = dict(local_id=row["local_id"], server_id=server if re.fullmatch("[0-9]{1,32}", server) else "",
+    job = dict(local_id=row["local_id"], create_time=row.get('create_time'), server_id=server if re.fullmatch("[0-9]{1,32}", server) else "",
                kind=item["media_kind"], size=meta.get("expected_size", 0), md5=meta.get("md5", ""),
                parent=None, digest=None)
     if len(encode(job)) > MAX_DESCRIPTOR or db.execute("SELECT count(*) FROM relay_media").fetchone()[0] >= MAX_JOBS:
@@ -84,6 +87,12 @@ def acknowledge(db, state, item, message):
 
 
 def resources(reader, group, job):
+    try:
+        value = rpc.lookup(reader, dict(job, talker=group), job['kind'], timeout=5)
+        if value is not None:
+            return value['resources'][:16]
+    except rpc.RPCError as exc:
+        raise reader_error(exc) from None
     command = [reader, "media", "--talker", group, "--local-id", str(job["local_id"])]
     if job["server_id"] and job["server_id"] != "0":
         command.extend(["--server-id", job["server_id"]])
@@ -161,10 +170,10 @@ def read_original(root, path, job):
     return bytes(data)
 
 
-def resolve(root, reader, group, job):
+def resolve(root, reader, group, job, staged=None):
     reason = "media_missing"
     candidates = []
-    for entry in resources(reader, group, job):
+    for entry in (resources(reader, group, job) if staged is None else staged):
         if not isinstance(entry, dict) or not isinstance(entry.get("local_paths"), list):
             continue
         if entry.get("thumbnail_only", False) is not False:
@@ -223,7 +232,37 @@ def validate(item, result):
     raise ValueError()
 
 
-def attempt(db, root, args, binding, sync, row):
+def batch_resources(db, state, row, group, cache):
+    # After authorization, prefetch only ready jobs in this same binding.
+    # Jobs with a pending receipt must go through status lookup first.
+    reader = state['reader']
+    client = rpc.native(reader)
+    if not client or cache is None:
+        return None
+    key = reader, group, row['event']
+    if key not in cache:
+        candidates = db.execute('''SELECT * FROM relay_media WHERE binding=? AND event<>? AND ready=1
+                                   AND resume<=? AND expires>? ORDER BY attempted,rowid LIMIT ?''',
+                                (row['binding'], row['event'], time.time(), time.time(), QUANTUM-1))
+        requests, keys = [], []
+        for entry in [row, *candidates]:
+            job = open_job(state, entry)
+            if job.get('create_time') is None or job.get('digest'):
+                continue
+            keys.append((reader, group, entry['event']))
+            requests.append(rpc.descriptor(dict(job, talker=group), job['kind']))
+        if len(requests) > 1:
+            try:
+                values = client.media_batch(requests)
+                cache.update((k, v['resources'][:16]) for k, v in zip(keys, values))
+            except rpc.Unavailable:
+                pass
+            except rpc.RPCError as exc:
+                raise reader_error(exc) from None
+    return cache.pop(key, None)
+
+
+def attempt(db, root, args, binding, sync, row, cache=None):
     state, groups = sync(root, args, binding)
     job = open_job(state, row)
     event, expires = row["event"], row["expires"]
@@ -242,7 +281,9 @@ def attempt(db, root, args, binding, sync, row):
         if outcome != "media_retry" or delay:
             return outcome, delay
         state, groups = sync(root, args, binding)
-    data, reason = resolve(root, state["reader"], groups[item["source_ref"]], job)
+    group = groups[item["source_ref"]]
+    staged = batch_resources(db, state, row, group, cache) if not job['digest'] else None
+    data, reason = resolve(root, state["reader"], group, job, staged)
     if reason in ("media_missing", "thumbnail_only"):
         return reason, 0
     state, _ = sync(root, args, binding)
@@ -273,19 +314,33 @@ def attempt(db, root, args, binding, sync, row):
     return validate(dict(item, digest=job["digest"]), result), result["retry_after"]
 
 
-def step(db, root, args, binding, sync, started, counts):
+BACKOFF = (1, 2, 5, 15, 60)
+
+
+def next_attempt_at(db):
+    # A binding pause or an unfinished text receipt takes precedence.
+    return db.execute('''SELECT MIN(MAX(m.resume, COALESCE(p.resume, 0)))
+                         FROM relay_media m LEFT JOIN pauses p USING(binding)
+                         WHERE m.ready=1 AND NOT EXISTS (
+                           SELECT 1 FROM pending t WHERE t.binding=m.binding)''').fetchone()[0]
+
+
+def step(db, root, args, binding, sync, started, counts, cache=None):
     row = db.execute("""SELECT * FROM relay_media WHERE binding=? AND ready=1 AND attempted<?
         AND resume<=? ORDER BY attempted,rowid LIMIT 1""", (binding["binding_id"], started, time.time())).fetchone()
     if not row:
         return False
     key = row["binding"], row["event"]
+    delay = BACKOFF[min(row['tries'], len(BACKOFF) - 1)]
+    now = time.time()
     with db:
-        db.execute("UPDATE relay_media SET attempted=? WHERE binding=? AND event=?", (time.time(), *key))
-    outcome, delay = attempt(db, root, args, binding, sync, row)
+        db.execute('UPDATE relay_media SET attempted=?,resume=?,tries=tries+1 WHERE binding=? AND event=?',
+                   (now, now + delay, *key))
+    outcome, remote = attempt(db, root, args, binding, sync, row, cache)
     counts[outcome] += 1
     with db:
         if outcome in ("media_delivered", "media_expired", "media_rejected", "media_corrupt", "media_oversize"):
             db.execute("DELETE FROM relay_media WHERE binding=? AND event=?", key)
-        elif delay:
-            db.execute("UPDATE relay_media SET resume=? WHERE binding=? AND event=?", (time.time()+delay, *key))
+        else:
+            db.execute("UPDATE relay_media SET resume=? WHERE binding=? AND event=?", (time.time()+max(delay, remote), *key))
     return True

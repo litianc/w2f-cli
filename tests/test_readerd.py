@@ -601,7 +601,8 @@ class Darwin(unittest.TestCase):
                     client.call('health')
             with self.assertRaisesRegex(readerd_client.RPCError, 'invalid_params'):
                 client.call('sync.page', talker='A', after_local_id=-1)
-            with self.assertRaisesRegex(readerd_client.RPCError, 'method_not_found'):
+            self.assertIn('media_batch_v1', client.call('capabilities')['features'])
+            with self.assertRaisesRegex(readerd_client.RPCError, 'invalid_params'):
                 client.call('media.batch')
             self.assertEqual(client.page(talker='A')['through_local_id'], 0)
             with client.connect() as channel:
@@ -626,3 +627,131 @@ class Darwin(unittest.TestCase):
             thread.join(4)
         self.assertFalse(thread.is_alive())
         self.assertFalse(client.path.exists())
+
+    def media_fixture(self):
+        import hashlib
+        from tests.test_forward_video import VIDEO, row
+
+        directory = self.root / 'resources'
+        directory.mkdir()
+        index = self.create(directory / 'hardlink.db', '')
+        index.execute('CREATE TABLE entry(kind, digest, filename)')
+        self.writer.execute('ALTER TABLE Msg_A ADD COLUMN packed_info_data BLOB')
+        for number, kind, payload in [(1, 'file', b'fixture'), (2, 'image', b'image'), (3, 'video', VIDEO)]:
+            path = directory / kind
+            path.write_bytes(payload)
+            digest = hashlib.md5(payload).hexdigest()
+            index.execute('INSERT INTO entry VALUES(?,?,?)', (kind, digest, str(path)))
+            content = (row()['text'] if kind == 'video' else
+                       f'<appmsg><type>6</type><title>fixture</title><md5>{digest}</md5>'
+                       f'<appattach><totallen>{len(payload)}</totallen></appattach></appmsg>')
+            packed = b'\x1a\x22\x22\x20' + digest.encode() if kind == 'image' else None
+            self.writer.execute('INSERT INTO Msg_A VALUES(?,?,1,10,?,?,?)',
+                                (number, number, 3 if packed else 49, content, packed))
+        voices = self.create(self.sources / 'media_1.db', '')
+        voices.execute("INSERT INTO Name2Id VALUES('A')")
+        voices.execute('CREATE TABLE VoiceInfo(chat_name_id,svr_id,local_id,create_time,voice_data)')
+        voices.execute('INSERT INTO VoiceInfo VALUES(2,4,4,10,?)', (b'#!AMR\nexample',))
+        self.service.sources()
+        self.service.db.db.resource_roots = [directory]
+
+        def resources(db, query, kind, _unused, _local):
+            with db.connect(directory / 'hardlink.db') as conn:
+                return [dict(local_paths=[v[0]]) for v in conn.execute(
+                    'SELECT filename FROM entry WHERE kind=? AND digest=?', (kind, query['md5']))]
+
+        self.reader.hardlink_resources = resources
+        items = [dict(kind=k, talker='A', local_id=i, server_id=i, create_time=10)
+                 for i, k in enumerate(('file', 'image', 'forward', 'voice'), 1)]
+        items[2]['item_path'] = '0'
+        self.addCleanup(self.service.invalidate)
+        return items, index
+
+    def test_m2_media_batch_reuse_and_invalidation(self):
+        items, index = self.media_fixture()
+        values = self.service.dispatch('media.batch', dict(requests=items))
+        self.assertEqual([v['contract'] for v in values], [x['kind'] + '_resource_v1' for x in items])
+        self.assertEqual([Path(v['resources'][0]['local_paths'][0]).name for v in values[:3]],
+                         ['file', 'image', 'video'])
+        self.assertEqual(values[3]['extension'], '.amr')
+        self.assertEqual(self.service.stats['snapshots'], 3)
+        self.assertEqual(self.service.stats['hardlink_snapshots'], 1)
+        self.assertEqual(self.service.dispatch('media.resolve', items[0]), values[0])
+        self.assertEqual(self.service.stats['hardlink_hits'], 3)
+        index.execute("DELETE FROM entry WHERE kind='file'")
+        self.assertEqual(self.service.dispatch('media.resolve', items[0])['resources'], [])
+        self.assertEqual(self.service.stats['hardlink_snapshots'], 2)
+        with self.assertRaisesRegex(ReadError, 'media_invalid'):
+            self.service.dispatch('media.resolve', dict(items[1], server_id=50))
+        self.no_clones()
+
+    def test_m2_media_idle_expiry_and_timeout(self):
+        items, _ = self.media_fixture()
+        self.service.dispatch('media.resolve', items[0])
+        lease = self.service.media.index[2]
+        self.assertLessEqual(lease.deadline - time.monotonic(), 1)
+        lease.timer.join(2)
+        self.no_clones()
+        with self.assertRaisesRegex(ReadError, 'lease_timeout'):
+            lease.execute('SELECT 1')
+
+        original = self.reader.hardlink_resources
+
+        def stall(*args):
+            result = original(*args)
+            self.service.media.index[2].timer.join(2)
+            return result
+
+        self.reader.hardlink_resources = stall
+        with self.assertRaisesRegex(ReadError, 'lease_timeout'):
+            self.service.dispatch('media.batch', dict(requests=items[:1]))
+        self.no_clones()
+
+    @contextmanager
+    def serve_fixture(self):
+        with readerd.singleton(self.runtime) as path, readerd.endpoint(path, self.service) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(.03,))
+            thread.start()
+            try:
+                with patch.dict(os.environ, W2F_READERD_RUNTIME=str(self.runtime)):
+                    yield
+            finally:
+                self.service.stop.set()
+                server.shutdown()
+                thread.join(3)
+                self.service.invalidate()
+
+    def test_m2_mac_service_collector_relay_mirror_uds(self):
+        from agents import wechat_feishu_mirror as mirror
+        from client import mac_service, relay_media
+        from client.collector import Collector
+
+        items, _ = self.media_fixture()
+        reader = self.root / 'synthetic'
+        reader.touch()
+        state = self.root / 'state'
+        collector = Collector(state)
+        with self.serve_fixture(), patch('subprocess.run', side_effect=AssertionError('unexpected CLI')):
+            collector.initialize(reader, 'fixture', page_size=1)
+            collector.enable('A')
+            collector.enable('B')
+            self.writer.executemany("INSERT INTO Msg_B VALUES(?,?,1,?,1,'fixture')",
+                                    [(10, 10, 20), (11, 11, 19), (12, 12, 21)])
+            with patch.object(self.service, 'dispatch', wraps=self.service.dispatch) as dispatch:
+                result = mac_service.run_resident_loop(state, local_only=True, max_cycles=2,
+                                                       service_dir=self.root / 'service', interval_seconds=1)
+                self.assertEqual(result['cycles_completed'], 2)
+                methods = [c.args[0] for c in dispatch.call_args_list]
+                self.assertIn('sync.batch', methods)
+                self.assertIn('watch.subscribe', methods)
+                self.assertIn('stats.capture', methods)
+                self.assertEqual([e['message']['local_id'] for e in collector.pending()['events']], [11, 10, 12])
+                page = mirror.source_page(dict(wechat_reader=reader, wechat_talker='B', page_size=1), 0)
+                self.assertEqual(page['messages'][0]['local_id'], 11)
+                self.assertTrue(relay_media.resources(reader, 'A', items[0]))
+                with patch.object(mirror, 'WECHAT_READER', reader):
+                    self.assertTrue(mirror.reader_media_result(dict(items[1], kind_name='image'))[0])
+                with readerd_client.prefetch(reader, items):
+                    self.assertTrue(readerd_client.lookup(reader, items[0], 'file')['resources'])
+                self.assertIn('media.batch', [c.args[0] for c in dispatch.call_args_list])
+                self.assertEqual(self.service.dispatch('stats.io', {})['capture_samples'], 3)
