@@ -120,23 +120,28 @@ def _scan(reader, db, args, username, table, sources, hints, related, ceiling):
                 continue
             names = {int(r['rowid']): str(r['user_name']) for r in conn.execute('SELECT rowid,user_name FROM Name2Id')}
             for r in rows:
-                item = dict(r)
-                sender = names.get(int(item.get('real_sender_id') or 0), '')
-                content = reader.visible_message_content(reader.decode_message_content(item), username, sender)
-                local_id = int(item['local_id'])
-                if local_id in result and str(result[local_id].get('server_id')) != str(item.get('server_id')):
-                    raise reader.ReaderError('不同分片出现重复本地 ID；需要重新核对源身份', 'source_collision')
-                item.update(talker=username, sender_wxid=sender,
-                            from_me=bool(db.self_username and sender == db.self_username), text=str(content), content=str(content),
-                            time=reader.time_iso(item.get('create_time')), kind_name=reader.message_kind(int(item.get('local_type') or 0), str(content)))
-                if item["kind_name"] == "forward_chat":
-                    try:
-                        from .forward_records import parse_record
-                    except ImportError:
-                        from forward_records import parse_record
-                    item["forward_items"] = parse_record(str(content))
-                result[local_id] = item
+                merge_row(reader, db, username, names, r, result)
     return latest, result, anchor_exists
+
+
+def merge_row(reader, db, username, names, r, result):
+    """Common P0/daemon decoding and cross-shard identity check."""
+    item = dict(r)
+    sender = names.get(int(item.get('real_sender_id') or 0), '')
+    content = reader.visible_message_content(reader.decode_message_content(item), username, sender)
+    local_id = int(item['local_id'])
+    if local_id in result and str(result[local_id].get('server_id')) != str(item.get('server_id')):
+        raise reader.ReaderError('不同分片出现重复本地 ID；需要重新核对源身份', 'source_collision')
+    item.update(talker=username, sender_wxid=sender,
+                from_me=bool(db.self_username and sender == db.self_username), text=str(content), content=str(content),
+                time=reader.time_iso(item.get('create_time')), kind_name=reader.message_kind(int(item.get('local_type') or 0), str(content)))
+    if item["kind_name"] == "forward_chat":
+        try:
+            from .forward_records import parse_record
+        except ImportError:
+            from forward_records import parse_record
+        item["forward_items"] = parse_record(str(content))
+    result[local_id] = item
 
 
 def source_signature(db):
