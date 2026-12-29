@@ -20,6 +20,11 @@ ROOT = Path(__file__).resolve().parents[1]
 PLATFORM_EXCLUSIONS = {
     # fclonefileat and APFS are macOS-specific. The independent protocol and
     # pagination tests in test_poll_io still run on the Windows and Linux jobs.
+    'test_readerd.Darwin.test_cursor_chronological_p0_parity': {'win32', 'linux'},
+    'test_readerd.Darwin.test_watch_pressure_enter_backoff': {'win32', 'linux'},
+    'test_readerd.Darwin.test_watch_pressure_backoff': {'win32', 'linux'},
+    'test_readerd.Darwin.test_watch_pressure_large': {'win32', 'linux'},
+    'test_readerd.Darwin.test_watch_pressure_combined': {'win32', 'linux'},
     'test_readerd.Darwin.test_shared_snapshot_p0_parity_cache_and_metadata': {'win32', 'linux'},
     'test_readerd.Darwin.test_uncovered_and_schema_reprobe_cold_anchor': {'win32', 'linux'},
     'test_readerd.Darwin.test_rotation_redaction_and_fenced_read': {'win32', 'linux'},

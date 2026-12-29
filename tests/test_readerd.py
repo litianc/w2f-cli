@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 import sqlcipher3
 
 from integrations import kqueue_watch, reader_sync, readerd_client
-from integrations.shard_router import ReadError, Request
+from integrations.shard_router import ReadError, Request, Scan
 from scripts import install_reader_sync
 
 if sys.platform == 'darwin':
@@ -26,6 +26,70 @@ if sys.platform == 'darwin':
 
 
 class Protocol(unittest.TestCase):
+    def test_watch_pressure_growth_yields(self):
+        service = NS(stop=threading.Event(), stats={'tail_scans': 0}, notify=lambda: True)
+        with patch.object(kqueue_watch, 'VNodes'):
+            watch = kqueue_watch.Watch(service)
+        watch.state.dirty(time.monotonic() - 2)
+        polls = []
+
+        def collect(timeout):
+            polls.append(timeout)
+            watch.state.dirty(time.monotonic())
+            if len(polls) >= 5:
+                service.stop.set()
+            return False
+
+        with patch.object(watch, 'collect', collect):
+            watch.run()
+        self.assertEqual(polls[:4], [0.05, 0, 0, 0.05])
+        self.assertGreater(watch.state.dirty_epoch, watch.state.scan_epoch)
+
+    def test_cursor_zero_time_and_frozen_upper_bound(self):
+        client = readerd_client.Client('unused')
+        first = dict(has_more=True, next={'time': 0, 'local_id': 11}, through_local_id=11)
+        final = dict(has_more=False, next=None, through_local_id=11)
+        params = dict(after_local_id=1, page_after_time=0, page_after_local_id=10)
+        with patch.object(client, '_p0', side_effect=[first, final]):
+            self.assertEqual(client._drain(params.copy()), [first, final])
+        with patch.object(client, '_p0', side_effect=[first, dict(final, through_local_id=12)]):
+            with self.assertRaisesRegex(readerd_client.RPCError, 'invalid_page'):
+                client._drain(params)
+
+    def test_cursor_rejects_invalid_progress(self):
+        client = readerd_client.Client('unused')
+        for previous, nxt in [
+            (None, {'time': 1, 'local_id': 2}),
+            (None, {'time': 1, 'local_id': 13}),
+            (None, {'time': -1, 'local_id': 3}),
+            (None, {'time': True, 'local_id': 3}),
+            (None, {'time': 1, 'local_id': '3'}),
+            (None, {'local_id': 3}),
+            (None, None),
+            (0, {'time': 0, 'local_id': 10}),
+            (0, {'time': 0, 'local_id': 9}),
+            (1, {'time': 0, 'local_id': 11}),
+            (1, {'time': 2, 'local_id': 2}),
+        ]:
+            params = dict(
+                after_local_id=2,
+                page_after_time=previous,
+                page_after_local_id=10 if previous is not None else 0,
+            )
+            page = dict(has_more=True, next=nxt, through_local_id=12)
+            final = dict(has_more=False, next=None, through_local_id=12)
+            with self.subTest(previous=previous, nxt=nxt), patch.object(
+                client, '_p0', side_effect=[page, final]
+            ), self.assertRaisesRegex(readerd_client.RPCError, 'invalid_page'):
+                client._drain(params)
+
+        req = Request('A', after_local_id=2, page_after_time=1, page_after_local_id=10)
+        for stamp, n in [(0, 11), (1, 10), (2, 2), (2, 13)]:
+            row = dict(create_time=stamp, local_id=n, sender_wxid='sender')
+            scan = Scan(req, 'Msg_A', latest=12, anchor=True, related={'a'}, rows={n: row})
+            with self.subTest(row=row), self.assertRaisesRegex(ReadError, 'source_gap'):
+                list(scan.pages({}, True))
+
     def test_windows_tail_and_reconcile(self):
         state = kqueue_watch.Epochs(0)
         for i in range(10):
@@ -174,6 +238,41 @@ class Darwin(unittest.TestCase):
 
     def put(self, db, n, t='A', server=None):
         db.execute(f"INSERT INTO Msg_{t} VALUES(?,?,1,?,1,'synthetic text')", (n, server or n, n // 2))
+
+    def test_cursor_chronological_p0_parity(self):
+        self.writer.executemany(
+            "INSERT INTO Msg_A VALUES(?,?,1,?,1,'synthetic text')",
+            [(1, 1, 1000), (10, 10, 2000), (11, 11, 1999)],
+        )
+        self.service.sources()
+
+        def p0(params):
+            return reader_sync.read_page(self.reader, self.service.db.db, Request(**params))
+
+        params = dict(talker='A', after_local_id=1)
+        expected = p0(params)
+        self.assertEqual([m['local_id'] for m in expected['messages']], [11, 10])
+        self.assertEqual(expected['next'], {'time': 2000, 'local_id': 10})
+        with self.subTest(method='sync.page'):
+            self.assertEqual(self.service.dispatch('sync.page', params), expected)
+
+        self.writer.execute("INSERT INTO Msg_A VALUES(12,12,1,2001,1,'synthetic text')")
+        params['limit'] = 1
+        cursor = params.copy()
+        pages = []
+        for stamp, n in [(1999, 11), (2000, 10), (2001, 12)]:
+            page = p0(cursor)
+            pages.append(page)
+            self.assertEqual(page['next'], {'time': stamp, 'local_id': n})
+            self.assertEqual(page['has_more'], n != 12)
+            with self.subTest(method='sync.page', n=n):
+                self.assertEqual(self.service.dispatch('sync.page', cursor), page)
+            cursor.update(through_local_id=12, page_after_time=stamp, page_after_local_id=n)
+        with self.subTest(method='sync.batch'):
+            self.assertEqual(self.service.dispatch('sync.batch', {'requests': [params]}), [pages])
+        client = readerd_client.Client(self.runtime)
+        with self.subTest(method='fallback'), patch.object(client, '_p0', side_effect=p0):
+            self.assertEqual(client._drain(params), pages)
 
     def test_shared_snapshot_p0_parity_cache_and_metadata(self):
         for t in 'AB':
@@ -358,6 +457,99 @@ class Darwin(unittest.TestCase):
                 self.assertLessEqual(lease.deadline - time.monotonic(), 5)
                 time.sleep(5.15)
                 self.no_clones()
+
+    def test_watch_pressure_enter_backoff(self):
+        self.check_pressure(noise=4, large=False)
+
+    def test_watch_pressure_backoff(self):
+        self.check_pressure(noise=5, large=False)
+
+    def test_watch_pressure_large(self):
+        self.check_pressure(noise=0, large=True)
+
+    def test_watch_pressure_combined(self):
+        self.check_pressure(noise=10, large=True)
+
+    def check_pressure(self, noise, large):
+        # Real SQLCipher writes and MAX snapshots. Simulate only the clock,
+        # coalesced vnode delivery and (where requested) the WAL size.
+        self.writer.execute('ALTER TABLE Msg_A RENAME TO Msg_Target')
+        self.writer.execute('ALTER TABLE Msg_B RENAME TO Msg_Noise')
+        service = self.service
+        stream = service.dispatch('watch.subscribe', {'talkers': ['Target']})
+        baseline = service.stats['snapshots']
+        probe = service.notify
+        now = 0  # milliseconds
+        writes = 0
+        injected = pending = False
+        starts, pushes = [], []
+        fingerprint = kqueue_watch.fingerprint
+
+        def stamp(path):
+            db, wal = fingerprint(path)
+            if large:
+                wal = (*wal[:2], 65 * 1024**2, wal[3])
+            return db, wal
+
+        def advance(ms):
+            nonlocal now, writes, pending
+            now += ms
+            while not injected and (writes + 1) * 50 <= now:
+                writes += 1
+                self.put(self.writer, writes, 'Noise')
+                pending = True
+            if now >= 16000:
+                service.stop.set()
+
+        def poll(timeout):
+            nonlocal pending
+            advance(round(timeout * 1000))
+            events = [self.first] if pending else []
+            pending = False
+            return events, False
+
+        def notify():
+            nonlocal injected, pending
+            starts.append(now)
+            growth = probe()
+            if not stream.empty():
+                pushes.append((now, stream.get_nowait()))
+            advance(70)
+            if not injected and starts[-1] >= 10000:
+                # Arrives after MAX, before collect(0). No further events.
+                self.put(self.writer, 1, 'Target')
+                injected = pending = True
+            if growth:
+                service.stop.set()
+            return growth
+
+        clock = NS(monotonic=lambda: now / 1000, time=lambda: now / 1000)
+        with (
+            patch.object(kqueue_watch, 'time', clock),
+            patch.object(kqueue_watch, 'fingerprint', stamp),
+            patch.object(service, 'notify', notify),
+            patch.object(service, 'watch_error', side_effect=AssertionError),
+        ):
+            watch = kqueue_watch.Watch(service)
+            watch.state.noise = noise
+            watch.state.dirty(-5)  # enter with a probe already due
+            with patch.object(watch.nodes, 'poll', poll):
+                watch.run()
+
+        # Each wait starts at collect(0). Continuous traffic hits the max,
+        # the final isolated write hits the quiet deadline (one poll tolerance).
+        first_wait = 2000 if noise == 4 else 3000
+        waits = [5000, 5000, 3000] if large else [first_wait, 3000, 3000, 3000, 3000]
+        self.assertEqual(service.stats['snapshots'] - baseline, len(starts))
+        self.assertEqual(len(starts), len(waits) + 1, starts[:8])
+        for a, b, wait in zip(starts, starts[1:], waits):
+            self.assertIn(b - a - 70, range(wait, wait + 51), starts)
+        self.assertEqual(pushes, [(starts[-1], True)])
+        self.assertEqual(service.stats['noise_filtered'], len(waits))
+        self.assertEqual(watch.state.noise, 0)
+        self.assertEqual(watch.state.window, (3, 5) if large else (0.3, 1))
+        page = service.dispatch('sync.page', {'talker': 'Target'})
+        self.assertEqual([r['local_id'] for r in page['messages']], [1])
 
     def test_rebind_and_event_during_probe(self):
         service = self.service

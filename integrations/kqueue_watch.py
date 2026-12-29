@@ -48,7 +48,11 @@ class Epochs:
 
     def finish(self, growth):
         self.noise = 0 if growth else self.noise + 1
-        return self.dirty_epoch != self.scan_epoch
+        # Queued writes retain their own first/last for due(), even when
+        # sustained noise or a large WAL rules out an immediate tail scan.
+        return self.dirty_epoch != self.scan_epoch and (
+            growth or (self.noise < 5 and not self.large)
+        )
 
     def check(self, now, wall):
         woke = abs(wall - now - self.clock) > 2
@@ -188,7 +192,12 @@ class Watch:
                     woke = self.collect(0.05)
                     if not woke and not self.state.due(time.monotonic()):
                         continue
-                    while not self.service.stop.is_set():
+                    # At most one immediate follow-up, even under constant growth.
+                    for tail in (False, True):
+                        if self.service.stop.is_set():
+                            break
+                        if tail:
+                            self.stats['tail_scans'] += 1
                         self.state.start()
                         growth = self.service.notify()
                         if growth is None:
@@ -199,7 +208,6 @@ class Watch:
                         self.collect(0)
                         if not self.state.finish(growth):
                             break
-                        self.stats['tail_scans'] += 1
                 except Exception as exc:
                     self.service.watch_error(exc)
                     self.version = None

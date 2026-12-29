@@ -145,16 +145,36 @@ class Client:
 
     def _drain(self, params):
         pages = []
+        base = params.get('after_local_id', 0)
+        high = params.get('through_local_id')
         while True:
             page = self._p0(params)
+            if high is None:
+                high = page['through_local_id']
+            if page['through_local_id'] != high or not base <= high < 2**63:
+                raise RPCError('invalid_page')
             pages.append(page)
+            nxt = page['next']
+            if nxt is None and not page['has_more']:
+                return pages
+            previous = params.get('page_after_time')
+            if (
+                not isinstance(nxt, dict)
+                or type(nxt.get('time')) is not int
+                or type(nxt.get('local_id')) is not int
+                or not 0 <= nxt['time'] < 2**63
+                or not base < nxt['local_id'] <= high
+                or (
+                    previous is not None
+                    and (nxt['time'], nxt['local_id'])
+                    <= (previous, params.get('page_after_local_id', 0))
+                )
+            ):
+                raise RPCError('invalid_page')
             if not page['has_more']:
                 return pages
-            nxt = page['next']
-            if not nxt or nxt['local_id'] <= params.get('page_after_local_id', 0):
-                raise RPCError('invalid_page')
             params.update(
-                through_local_id=page['through_local_id'],
+                through_local_id=high,
                 page_after_time=nxt['time'],
                 page_after_local_id=nxt['local_id'],
             )

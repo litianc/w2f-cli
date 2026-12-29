@@ -117,13 +117,18 @@ class Scan:
         ordered = sorted(
             self.rows.values(), key=lambda r: (int(r.get('create_time') or 0), int(r['local_id']))
         )
-        last = max(req.page_after_local_id, req.after_local_id)
+        last = (
+            (req.page_after_time, req.page_after_local_id)
+            if req.page_after_time is not None else None
+        )
         for offset in range(0, max(len(ordered), 1), size):
             rows = ordered[offset : offset + size]
             for item in rows:
-                if int(item['local_id']) <= last:
+                local_id = int(item['local_id'])
+                cursor = (int(item.get('create_time') or 0), local_id)
+                if not req.after_local_id < local_id <= high or (last is not None and cursor <= last):
                     raise ReadError('source_gap')
-                last = int(item['local_id'])
+                last = cursor
                 item['chat'] = contacts.get(req.talker, {}).get('display_name') or req.talker
                 sender = item['sender_wxid']
                 item['sender'] = contacts.get(sender, {}).get('display_name') or sender
@@ -132,9 +137,7 @@ class Scan:
                 'messages': rows,
                 'through_local_id': high,
                 'has_more': offset + size < len(ordered),
-                'next': {'time': int(rows[-1].get('create_time') or 0), 'local_id': last}
-                if rows
-                else None,
+                'next': {'time': last[0], 'local_id': last[1]} if rows else None,
             }
             if not drain:
                 break
