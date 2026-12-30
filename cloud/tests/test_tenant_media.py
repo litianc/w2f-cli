@@ -29,6 +29,19 @@ else:
 
 
 class MediaFixture(RelayFixture):
+    def wait_media_due(self, root):
+        # A new CLI process honours the persisted backoff, including after
+        # a lost ACK. Exercise the actual deadlines without editing the queue.
+        jobs = self.local(root, "SELECT attempted,resume,tries FROM relay_media WHERE ready=1")
+        self.assertTrue(jobs)
+        for attempted, resume, tries in jobs:
+            self.assertGreaterEqual(tries, 1)
+            self.assertGreaterEqual(resume, attempted + (1, 2, 5, 15, 60)[min(tries, 5)-1])
+        delay = max(row[1] for row in jobs) - time.time()
+        self.assertLessEqual(delay, 6)  # these scenarios need at most three retries
+        if delay > 0:
+            time.sleep(delay)
+
     def device(self):
         result = self.setup_device()
         reader = result[0]/"reader"
@@ -123,10 +136,12 @@ class Media(MediaFixture):
         self.assertTrue(all(1780 < expires-time.time() <= 1800 for expires, in due))
         self.attach(root, 6, b"later file")
         self.attach(root, 1, PNG)
+        self.wait_media_due(root)
         self.assertEqual(self.cli(root)["media_pending"], 1)
         rows = self.messages(app)
         self.assertEqual([r["parent_message_id"] for r in rows[7:]], [rows[i]["message_id"] for i in (0, 5)])
         self.attach(root, 7, PNG)
+        self.wait_media_due(root)
         self.assertEqual(self.cli(root)["media_pending"], 0)
         self.assertEqual(self.messages(app)[-1]["parent_message_id"], rows[6]["message_id"])
 
@@ -324,6 +339,7 @@ class Media(MediaFixture):
         self.add(root, "file")
         self.cli(root)
         path = self.attach(root, 1, self.mark.encode())
+        self.wait_media_due(root)
         self.mock.accepted.clear()
         self.mock.release.clear()
         self.mock.chat_modes[spec["chat_id"]] = "hold_reply"
@@ -337,8 +353,10 @@ class Media(MediaFixture):
             self.logs.extend(client.communicate(timeout=20))
         path.unlink()
         launch()
+        self.wait_media_due(root)
         self.assertEqual(self.cli(root)["media_unknown"], 1)
         self.append(root, "after")
+        self.wait_media_due(root)
         self.assertEqual(self.cli(root)["media_unknown"], 1)
         self.assertEqual(len(self.uploads(app)), 1)
         self.assertEqual(len(self.messages(app)), 3)
@@ -361,8 +379,10 @@ class Media(MediaFixture):
         self.assertNotIn(self.mark, str(rows))
         self.attach(root, 1, PNG)
         self.mock.chat_modes[spec["chat_id"]] = "server_error"
+        self.wait_media_due(root)
         self.assertEqual(self.cli(root)["media_unknown"], 1)
         self.mock.chat_modes.pop(spec["chat_id"])
+        self.wait_media_due(root)
         self.assertEqual(self.cli(root)["media_unknown"], 1)
         self.assertEqual(len(self.uploads(app)), 2)
         self.assertEqual(self.mock.count_requests("POST", "/open-apis/im/v1/messages/", app), 2)
@@ -400,6 +420,7 @@ class Media(MediaFixture):
             self.assertTrue(self.mock.accepted.is_set())
         finally:
             self.mock.release.set()
+        self.wait_media_due(root)
         self.assertEqual(self.cli(root)["media_unknown"], 1)
         self.assertEqual(len(self.uploads(app)), 1)
         self.assertEqual(len(self.messages(app)), 2)
@@ -429,6 +450,7 @@ class Media(MediaFixture):
             self.wire.app = original
             self.logs.extend(client.communicate(timeout=10))
         path.unlink()
+        self.wait_media_due(root)
         self.assertEqual(self.cli(root)["media_delivered"], 1)
         self.assertEqual(len(self.uploads(app)), 1)
         self.assertEqual(self.mock.count_requests("POST", "/open-apis/im/v1/messages/", app), 1)

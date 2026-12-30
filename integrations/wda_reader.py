@@ -278,9 +278,9 @@ def cmd_sync_page(args: argparse.Namespace) -> dict:
         return True
 
     rows = [map_row(talker, m, names) for m in pending if visible(m)]
-    rows.sort(key=lambda r: r["local_id"])
+    rows.sort(key=lambda r: (r["create_time"], r["local_id"]))
+    has_more = len(rows) > max(1, int(args.limit))
     rows = rows[: max(1, int(args.limit))]
-    has_more = after + len(rows) < high and bool(rows)
     # `next` anchors on the last row of this page so the next call resumes
     # exactly after it even when several messages share one timestamp.
     last = rows[-1] if rows else None

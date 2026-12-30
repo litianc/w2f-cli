@@ -15,6 +15,8 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from integrations.poll_guard import PollGuard
+from integrations.queue_wake import QueueWake
+from integrations import readerd_client as rpc
 from client import device_state, pairing, relay_media
 from w2f_protocol.relay_media import LABEL, TTL
 from client.collector import CollectionError, Collector
@@ -113,6 +115,8 @@ def collect(db, root, args, binding, stats, sync=authorize):
             db.execute("INSERT INTO streams(binding,cursor) VALUES(?,?)", (scope, high))
         stats["initialized"] += 1
         return
+    if not page['messages'] and stream['high'] is None and high == stream['cursor']:
+        return
     now = int(time.time())
     expires = min(now + LIFETIME, int(datetime.fromisoformat(binding["expires_at"]).timestamp()))
     media_expires = now + getattr(args, "media_ttl", TTL)
@@ -138,6 +142,7 @@ def collect(db, root, args, binding, stats, sync=authorize):
         db.execute("UPDATE streams SET cursor=?, high=?, anchor_time=?, anchor_id=? WHERE binding=?",
                    (stream["cursor"] if after else high, high if after else None,
                     after["time"] if after else None, after["local_id"] if after else None, scope))
+    rpc.captured(state['reader'], page['messages'])
 
 
 def validate(item, response, *, lookup):
@@ -265,6 +270,7 @@ def rotate(db, path, root, args, bindings, stats):
     identity = threading.Lock()
     started = time.time()
     media_turns = Counter()
+    media_cache = {b['binding_id']: {} for b in bindings}
 
     def sync(*params):
         with identity:
@@ -286,12 +292,13 @@ def rotate(db, path, root, args, bindings, stats):
                 return counts, not counts["retry"], True
             if media_turns[scope] < relay_media.QUANTUM:
                 media_turns[scope] += 1
-                return counts, relay_media.step(worker, root, args, binding, sync, started, counts), True
+                return counts, relay_media.step(worker, root, args, binding, sync, started, counts, media_cache[scope]), True
             return counts, False, True
 
-    with db:
-        start = db.execute("SELECT offset FROM rotation").fetchone()[0] % len(bindings)
-        db.execute("UPDATE rotation SET offset=?", (start+1,))
+    start = db.execute("SELECT offset FROM rotation").fetchone()[0] % len(bindings)
+    if len(bindings) > 1 and not _idle(db):
+        with db:
+            db.execute("UPDATE rotation SET offset=?", (start+1,))
     ready = deque((b, False, 0) for b in bindings[start:]+bindings[:start])
     active = {}
     errors = []
@@ -379,17 +386,33 @@ def tick(root, args):
         if not getattr(args, '_schema_ready', False) or not db.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='rotation'").fetchone():
             db.executescript(SCHEMA)
+            if 'tries' not in {r[1] for r in db.execute('PRAGMA table_info(relay_media)')}:
+                db.execute('ALTER TABLE relay_media ADD COLUMN tries INTEGER NOT NULL DEFAULT 0')
             args._schema_ready = True
+        if getattr(args, '_wake', None):
+            args._wake.arm(path)
         stats["expired"] = sweep(db, stats)
         if not args.cleanup_only:
             sample, quiet = _quiet_round(root, db, args)
             if quiet:
+                args._next_attempt = args._expiry = None
+                args._more_pages = False
                 return dict(stats, pending=0, media_pending=0)
-            state, _ = authorize(root, args)
+            state, groups = authorize(root, args)
+            if getattr(args, '_listener', None):
+                talkers = [groups[b['source_ref']] for b in state['bindings']]
+                args._listener.start(state['reader'], talkers, getattr(args, 'profile_mode', 'balanced'), args.interval)
             stats["media_retired"] = reconcile_media(root, state)
             rotate(db, path, root, args, state["bindings"], stats)
             if sample and not any(stats.values()) and _idle(db):
                 args._guard.commit(sample)
+        if getattr(args, '_wake', None):
+            args._wake.arm(path)
+        args._next_attempt = relay_media.next_attempt_at(db)
+        args._expiry = db.execute('''SELECT MIN(expires) FROM (
+            SELECT MIN(expires) AS expires FROM pending UNION ALL SELECT MIN(expires) FROM relay_media
+            UNION ALL SELECT MIN(resume) FROM pauses)''').fetchone()[0]
+        args._more_pages = bool(db.execute('SELECT 1 FROM streams WHERE high IS NOT NULL LIMIT 1').fetchone())
         return dict(stats, pending=db.execute("SELECT count(*) FROM pending").fetchone()[0],
                     media_pending=db.execute("SELECT count(*) FROM relay_media").fetchone()[0])
 
@@ -398,26 +421,51 @@ def run(args):
     if ((args.interval is not None and not 1 <= args.interval <= 3600)
             or (args.rounds is not None and (args.rounds < 1 or args.interval is None))):
         raise CollectionError("invalid_arguments", "请核对 --interval 和 --rounds")
-    if args.interval:
-        args._guard = PollGuard()
-    remaining = args.rounds if args.interval else 1
-    while True:
-        try:
-            print(json.dumps(pairing.run(args)), flush=True)
-        except CollectionError as error:
-            if not args.interval or error.code != "pairing_unconfirmed":
-                raise
-            print(json.dumps(dict(paused=True, error=error.code)), flush=True)
-        if remaining is not None:
-            remaining -= 1
-            if not remaining:
-                return 0
-        # Sleep independently of network polling. Use the normal private directory
-        # lock for offline sweeps even during long pauses or service outages.
-        deadline = time.monotonic() + args.interval
-        cleanup = copy(args)
-        cleanup.cleanup_only = True
-        while (left := deadline - time.monotonic()) > 0:
-            time.sleep(min(left, 1))
-            if time.monotonic() < deadline:
+    if not args.interval:
+        print(json.dumps(pairing.run(args)), flush=True)
+        return 0
+    args._guard = PollGuard(args.interval)
+    wake = args._wake = QueueWake()
+    args._listener = rpc.Listener(wake)
+    remaining = args.rounds
+    try:
+        while True:
+            wake.clear()
+            try:
+                result = pairing.run(args)
+                print(json.dumps(result), flush=True)
+            except CollectionError as error:
+                if error.code != 'pairing_unconfirmed':
+                    raise
+                print(json.dumps(dict(paused=True, error=error.code)), flush=True)
+                cleanup = copy(args)
+                cleanup.cleanup_only = True
                 pairing.run(cleanup)
+                args._expiry, args._next_attempt = cleanup._expiry, None
+                args._more_pages = False
+            if remaining is not None:
+                remaining -= 1
+                if not remaining:
+                    return 0
+            now = time.time()
+            deadline = now + args.interval
+            if not args.cleanup_only:
+                if args._next_attempt is not None and (args._next_attempt > now or
+                        any(result.get(key) for key in relay_media.COUNTERS)):
+                    deadline = min(deadline, max(now + .01, args._next_attempt))
+                if args._more_pages and not any(result.get(k) for k in ('paused', 'retry', 'unknown', 'failed')):
+                    deadline = min(deadline, now + .01)
+            while not wake.is_set():
+                due = min(deadline, args._expiry) if args._expiry is not None else deadline
+                changed = wake.wait_change(due - time.time())
+                if changed or wake.is_set() or time.time() >= deadline:
+                    break
+                cleanup = copy(args)
+                cleanup.cleanup_only = True
+                pairing.run(cleanup)
+                args._expiry = cleanup._expiry
+            if wake.is_set():
+                args._guard.last = None
+    finally:
+        args._listener.close()
+        wake.close()

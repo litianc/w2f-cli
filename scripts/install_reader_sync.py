@@ -27,7 +27,7 @@ def _atomic_write(path, content):
 EXTENSIONS = (
     'snapshot_io', 'poll_guard', 'shard_hints', 'reader_sync', 'forward_records',
     'reader_voice', 'reader_images', 'reader_forward', 'reader_files', 'file_messages',
-    'readerd', 'readerd_client', 'shard_router', 'kqueue_watch',
+    'readerd', 'reader_media', 'reader_stats', 'readerd_client', 'shard_router', 'kqueue_watch',
 )
 
 # Review upstream credential and decoding seams alongside Snapshot/connect.
@@ -48,6 +48,22 @@ PINNED = {
 
 
 def check_readerd(text, tree, database):
+    # New RPCs call the upstream resource helpers. Reject ambiguous entry
+    # points and direct SQLite access outside DatabaseSet.connect.
+    for name, arity in (('resolve_username', 2), ('hardlink_resources', 5)):
+        functions = [n for n in tree.body if getattr(n, 'name', None) == name]
+        if len(functions) != 1 or not isinstance(functions[0], ast.FunctionDef):
+            raise RuntimeError('Reader media signature changed')
+        fn = functions[0]
+        if (fn.decorator_list or len(fn.args.args) != arity or fn.args.vararg
+                or fn.args.kwarg or fn.args.posonlyargs or fn.args.kwonlyargs):
+            raise RuntimeError('Reader media signature changed')
+        calls = [n.func for n in ast.walk(fn) if isinstance(n, ast.Call)]
+        db_connect = fn.args.args[0].arg + '.connect'
+        if (any(isinstance(c, ast.Attribute) and c.attr == 'connect'
+                and ast.unparse(c) != db_connect for c in calls)
+                or (name == 'hardlink_resources' and not any(ast.unparse(c) == db_connect for c in calls))):
+            raise RuntimeError('Reader media snapshot signature changed')
     for name, digest in PINNED.items():
         method = name in ('__init__', 'key_spec_for', 'validated_key_spec', 'contact_index')
         scope = database.body if method else tree.body

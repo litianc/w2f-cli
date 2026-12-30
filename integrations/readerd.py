@@ -19,21 +19,26 @@ from pathlib import Path
 
 if __package__:
     from . import snapshot_io as io
-    from .kqueue_watch import Watch
+    from .reader_stats import Meter
+    from .reader_media import Batch
+    from .kqueue_watch import Watch, PROFILES
     from .poll_guard import fingerprint, stamp
     from .shard_router import ReadError, Request, ShardRouter
 else:
     import snapshot_io as io
-    from kqueue_watch import Watch
+    from reader_stats import Meter
+    from reader_media import Batch
+    from kqueue_watch import Watch, PROFILES
     from poll_guard import fingerprint, stamp
     from shard_router import ReadError, Request, ShardRouter
 
 
 CAPABILITIES = {
     'contracts': ['ordered_sync_v1'],
-    'features': ['sync_batch_v1', 'change_stream_v1', 'io_stats_v1'],
+    'features': ['sync_batch_v1', 'change_stream_v1', 'io_stats_v1', 'media_batch_v1'],
 }
 FAULTS = {
+    'media_invalid',
     'source_missing',
     'source_gap',
     'source_collision',
@@ -110,6 +115,7 @@ class Sources:
         self.reader, self.directory, self.stats = reader, directory, stats
         self.db = reader.DatabaseSet(config)
         self.self_username = self.db.self_username
+        self.observe_snapshot = None
         self.cache = {}
         self.discovered = set()
         self.version = self.signature()
@@ -140,8 +146,11 @@ class Sources:
         deadline = time.monotonic() + (5 if drain else 0.95)
         try:
             with ExitStack() as stack:
-                copy = stack.enter_context(io.snapshot(path, self.directory))
+                copy = stack.enter_context(io.snapshot(path, self.directory, stats=self.stats))
+                if self.observe_snapshot is not None:
+                    stack.enter_context(self.observe_snapshot(copy))
                 self.stats['snapshots'] += 1
+                self.stats['snapshot_mode'] = 'snapshot_limited' if copy.parent.name == 'limited' else None
                 self.stats['limited_snapshots' if copy.parent.name == 'limited' else 'clones'] += 1
                 self.stats['snapshot_bytes'] += copy.stat().st_size
                 wal = Path(str(copy) + '-wal')
@@ -208,7 +217,10 @@ class Sources:
 
 
 class Service:
-    def __init__(self, reader, config, directory):
+    def __init__(self, reader, config, directory, profile_mode='balanced', interval=None):
+        self.media = Batch()
+        self.profile_mode, self.interval = profile_mode, interval
+        self.meter = Meter()
         self.reader, self.config, self.directory = reader, config, directory
         self.stop = threading.Event()
         self.lock = threading.RLock()
@@ -227,6 +239,7 @@ class Service:
         self.warning = None
 
     def invalidate(self):
+        self.media.close()
         self.router.invalidate()
         if self.db is not None:
             self.db.cache.clear()
@@ -257,7 +270,8 @@ class Service:
             raise ReadError('shard_uncovered') from None
 
     def wal_stats(self, sample):
-        sizes = [wal[2] for _, wal in sample.values() if wal]
+        sizes = [wal[2] for path, (_, wal) in sample.items() if wal and
+                 (path not in self.router.shards or self.router.shards[path].kind != 'EXCLUDED')]
         self.stats['wal_bytes'] = sum(sizes)
         self.stats['large_wal_warning'] = any(n > 64 * 1024**2 for n in sizes)
         return self.stats['large_wal_warning']
@@ -287,7 +301,22 @@ class Service:
             if method == 'health':
                 return {'ok': self.warning is None, 'warning': self.warning}
             if method == 'stats.io':
-                return dict(self.stats, warning=self.warning)
+                return self.meter.report(self)
+            if method == 'stats.capture':
+                return self.meter.record(params.get('samples'))
+            if method in ('media.resolve', 'media.batch'):
+                try:
+                    if method == 'media.batch' and set(params) != {'requests'}:
+                        raise ReadError('invalid_params')
+                    self.sources()
+                    items = [params] if method == 'media.resolve' else params.get('requests')
+                    values = self.media.resolve(self.db, items)
+                    return values[0] if method == 'media.resolve' else values
+                except Exception as exc:
+                    self.media.close()
+                    if fault(exc) != 'invalid_params':
+                        self.warning = fault(exc)
+                    raise ReadError(fault(exc)) from None
             try:
                 if method == 'sync.page':
                     requests = [Request(**params)]
@@ -445,14 +474,9 @@ def singleton(directory):
         yield path
 
 
-def serve(reader, config, directory):
-    with singleton(directory) as path, ExitStack() as stack:
-        if not io.doctor(directory)['ok']:
-            raise ReadError('snapshot_unstable')
-        service = Service(reader, config, directory)
-        stack.callback(service.invalidate)
-        watch = Watch(service)
-        stack.callback(watch.nodes.close)
+@contextmanager
+def endpoint(path, service):
+    with ExitStack() as stack:
         server = Server(str(path), Handler, bind_and_activate=False)
         server.service = service
         stack.enter_context(server)
@@ -460,6 +484,18 @@ def serve(reader, config, directory):
         stack.callback(path.unlink, missing_ok=True)
         path.chmod(0o600)
         server.server_activate()
+        yield server
+
+
+def serve(reader, config, directory, profile_mode='balanced', interval=None):
+    with singleton(directory) as path, ExitStack() as stack:
+        if not io.doctor(directory)['ok']:
+            raise ReadError('snapshot_unstable')
+        service = Service(reader, config, directory, profile_mode, interval)
+        stack.callback(service.invalidate)
+        watch = Watch(service)
+        stack.callback(watch.nodes.close)
+        server = stack.enter_context(endpoint(path, service))
         thread = threading.Thread(target=watch.run)
         thread.start()
         stack.callback(thread.join)
@@ -473,10 +509,12 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(prog='w2f-readerd')
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--runtime', type=Path, required=True)
+    parser.add_argument('--profile-mode', choices=PROFILES, default='balanced')
+    parser.add_argument('--interval', type=float)
     args = parser.parse_args()
     try:
         import rion_wechat_reader
 
-        serve(rion_wechat_reader, args.config, args.runtime)
+        serve(rion_wechat_reader, args.config, args.runtime, args.profile_mode, args.interval)
     except Exception as exc:
         sys.exit(fault(exc))

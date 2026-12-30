@@ -26,7 +26,7 @@
 - **飞书应用**：由 App ID 标识的飞书开放平台应用，使用 App Secret 获取自身授权；群绑定指定其所属发送应用。
 - **飞书机器人**：飞书应用启用的机器人身份，其可见群及群内操作权限受该应用授权与群内角色约束；与应用 App ID、群 chat_id 分别表达。
 - **WDA**：WeChatDataAnalysis，Windows 端依赖的第三方本机微信数据 API。
-- **读取器契约（ordered_sync_v1）**：读端与发送端的解耦接口。核心不变式：`local_id` 严格单调、`next` 必须推进、`through_local_id` 是扫描时刻的快照上界。
+- **读取器契约（ordered_sync_v1）**：读端与发送端的解耦接口。核心不变式：`(create_time, local_id)` 分页顺序严格递增、`next` 必须推进、`through_local_id` 是扫描时刻的快照上界。
 - **游标（Cursor）**：单机镜像中，某绑定已同步到的 `local_id` 位置，是该绑定续传的依据；云端采集场景使用各阶段的独立进度，不能用一个游标代替全部状态。
 - **kind_name**：消息在渲染/发送层的类型名（text / image / video / …），由读取器从源类型映射。
 - **local_paths**：读取器 `media` 命令返回的、真实存在的本地媒体路径。找不到就返回空并走占位，不得伪造。

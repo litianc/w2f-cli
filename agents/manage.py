@@ -31,7 +31,7 @@ def read_config(path):
 def write_runtime_config(value,path):
     # All values accepted from the browser are allowlisted separately. Runtime
     # paths are supplied only by local config/CLI, never arbitrary HTTP bodies.
-    value={k:v for k,v in value.items() if k in SETUP_FIELDS|{'sqlite_file','data_dir','media_dir','log_dir','state_file','wechat_reader','realtime_wakeup','realtime_stream_url','sender_map','macos_image_key_derivation','image_original_wait_seconds','image_original_auto_retry','source_min_interval'}}
+    value={k:v for k,v in value.items() if k in SETUP_FIELDS|{'sqlite_file','data_dir','media_dir','log_dir','state_file','wechat_reader','realtime_wakeup','realtime_stream_url','sender_map','macos_image_key_derivation','image_original_wait_seconds','image_original_auto_retry','source_min_interval','profile_mode','interval'}}
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n',encoding='utf-8');tmp.chmod(0o600);tmp.replace(path)
 
@@ -450,7 +450,8 @@ class Manager:
             return {'ok':result.get('contract')=='ordered_sync_v1'}
         if resource=='wizard/check-target':return check_target(query.get('profile',''),query.get('chat_id',''),s)
         if resource=='status':
-            return {'version':'0.3.3','started_at':self.started,'bindings':[{**b,**s.status(b['id'])} for b in s.list_bindings()], 'confirmations':len(s.list_confirmations()),'media_failures':len(s.list_media_failures()),'actions':s.actions()[:20]}
+            from integrations.readerd_client import health
+            return {'reader_io':health(read_config(self.config_path).get('wechat_reader') or 'rion-wechat-cli'),'version':'0.3.3','started_at':self.started,'bindings':[{**b,**s.status(b['id'])} for b in s.list_bindings()], 'confirmations':len(s.list_confirmations()),'media_failures':len(s.list_media_failures()),'actions':s.actions()[:20]}
         raise ValueError('接口不存在')
     def post(self,resource,data,actor='codex'):
         s=self.store;op=data.get('op');result=None
@@ -616,7 +617,9 @@ class Manager:
             with s.connect() as db:
                 row=db.execute('SELECT * FROM media_jobs WHERE id=?',(int(data['id']),)).fetchone()
                 if not row or row['state']=='uploaded':raise ValueError('失败项不存在或已成功')
-                if row['state'] not in {'pending','processing'}:
+                if row['state'] == 'pending':
+                    db.execute('UPDATE media_jobs SET updated_at=0 WHERE id=?',(row['id'],))
+                elif row['state'] != 'processing':
                     if row['media_type']=='image_original':
                         db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(f"image-original-auto:{row['id']}",json.dumps({'active':False,'next_attempt_at':None})))
                     db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(f"media_retry_base:{row['id']}",json.dumps(row['attempts'])))

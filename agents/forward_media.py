@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from integrations import readerd_client as rpc, media_stage
 
 from integrations.forward_records import parse_record, walk_records
 from integrations.reader_forward import matches_video
@@ -46,11 +47,13 @@ def stage_video(mirror, config, row, video):
                '--server-id', str(row.get('server_id') or 0), '--create-time', str(row['create_time']),
                '--item-path', video['path']]
     try:
-        result = mirror.subprocess.run(command, cwd=mirror.ROOT, capture_output=True,
-                                       text=True, encoding='utf-8', timeout=60)
-        if result.returncode:
-            raise mirror.CliError('resource_missing: 转发视频读取失败，请检查读取器扩展及本机下载状态')
-        data = json.loads(result.stdout).get('data', {})
+        data = rpc.lookup(command[0], row, 'forward', item_path=video['path'])
+        if data is None:
+            result = mirror.subprocess.run(command, cwd=mirror.ROOT, capture_output=True,
+                                           text=True, encoding='utf-8', timeout=60)
+            if result.returncode:
+                raise mirror.CliError('resource_missing: 转发视频读取失败，请检查读取器扩展及本机下载状态')
+            data = json.loads(result.stdout).get('data', {})
         expected = {'contract':'forward_resource_v1','talker':row['talker'],
                     'local_id':int(row['local_id']),'server_id':int(row.get('server_id') or 0),
                     'create_time':int(row['create_time']),'item_path':video['path'],'media':media}
@@ -62,17 +65,7 @@ def stage_video(mirror, config, row, video):
                 if not matches_video(source, media):
                     continue
                 directory.mkdir(parents=True, exist_ok=True)
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-                with os.fdopen(fd, 'wb') as target, source.open('rb') as origin:
-                    if hasattr(os, 'fchmod'):  # POSIX-only; Windows already enforces the mode via os.open.
-                        os.fchmod(target.fileno(), 0o600)
-                    remaining = int(media['size']) + 1
-                    while remaining:
-                        chunk = origin.read(min(1024 * 1024, remaining))
-                        if not chunk:
-                            break
-                        target.write(chunk)
-                        remaining -= len(chunk)
+                media_stage.copy(source, path, int(media['size']))
                 if matches_video(path, media):
                     return str(path)
                 path.unlink(missing_ok=True)

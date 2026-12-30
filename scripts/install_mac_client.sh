@@ -15,7 +15,8 @@ PROBE_TALKER=""
 CLOUD_URL=""
 CA_FILE=""
 CODE_FILE=""
-INTERVAL="5"
+INTERVAL=""
+PROFILE_MODE="balanced"
 DEFER_UNSUPPORTED=0
 NO_RUN_AT_LOAD=0
 START_AFTER=0
@@ -41,7 +42,8 @@ Options:
   --url HTTPS_URL         Cloud intake HTTPS origin (https://host[:port])
   --ca-file PATH          Trusted CA certificate PEM path
   --code-file PATH        Optional private JSON file with {"code": "..."} (otherwise prompts securely)
-  --interval SECONDS      Resident polling interval in seconds (default: 5)
+  --interval SECONDS      Override reconciliation interval in seconds
+  --profile-mode MODE     balanced (default), eco or fast
   --defer-unsupported     Pass --defer-unsupported to the resident collector loop
   --no-run-at-load        Install LaunchAgent with RunAtLoad=false (disable login autostart)
   --start                 Start LaunchAgent immediately after install (requires completed enrollment)
@@ -117,6 +119,11 @@ while [ "$#" -gt 0 ]; do
         --code-file)
             require_arg "$@"
             CODE_FILE="$2"
+            shift 2
+            ;;
+        --profile-mode)
+            require_arg "$@"
+            PROFILE_MODE="$2"
             shift 2
             ;;
         --interval)
@@ -326,8 +333,11 @@ INSTALL_ARGS=(
     --plist-dir "$PLIST_DIR"
     --working-dir "$REPO_ROOT"
     --python "$VENV_PYTHON"
-    --interval "$INTERVAL"
+    --profile-mode "$PROFILE_MODE"
 )
+if [ -n "$INTERVAL" ]; then
+    INSTALL_ARGS+=(--interval "$INTERVAL")
+fi
 if [ "$DEFER_UNSUPPORTED" -eq 1 ]; then
     INSTALL_ARGS+=(--defer-unsupported)
 fi

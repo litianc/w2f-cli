@@ -35,7 +35,9 @@ def read_voice(reader, db, args):
                         raise ValueError('invalid voice resource size')
                     if value.startswith((b'\x02#!SILK_V3', b'#!SILK_V3', b'#!AMR')):
                         candidates[value] = '.amr' if value.startswith(b'#!AMR') else '.silk'
-        except Exception:
+        except Exception as exc:
+            if getattr(exc, 'code', None) in ('lease_timeout', 'snapshot_unstable', 'snapshot_limited', 'shard_uncovered'):
+                raise
             errors += 1  # Never expose database keys, paths or decrypted bytes.
     if errors or len(candidates) != 1:
         code = 'voice_ambiguous' if len(candidates)>1 else ('voice_database_unreadable' if errors else 'voice_resource_missing')

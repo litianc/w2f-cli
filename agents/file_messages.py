@@ -5,6 +5,7 @@ import os
 import tempfile
 import time
 from pathlib import Path
+from integrations import readerd_client as rpc, media_stage
 
 from integrations.file_messages import MAX_FILE_BYTES, file_share, matches_file, safe_filename
 
@@ -50,27 +51,37 @@ def stage_initial(mirror, store, message, row):
     return path, False
 
 
+def pending_options(row):
+    meta = file_share(row, with_type=True)
+    if meta and meta.pop('app_type') == 74 and meta.get('md5') and row.get('sender_wxid'):
+        return dict(pending_file_metadata=json.dumps({**meta, 'sender_wxid': row['sender_wxid']}, ensure_ascii=False))
+    return {}
+
+
 def stage_file(mirror, row):
     metadata = file_share(row)
     if not metadata or not metadata['size']:
         raise mirror.CliError('resource_invalid: 文件缺少可靠的大小信息')
     if metadata['size'] > MAX_FILE_BYTES:
         raise mirror.CliError('resource_too_large: 文件超过 100 MB，等待人工处理')
-    candidates, _ = mirror.reader_media_result(row)
+    options = pending_options(row)
+    data = rpc.lookup(mirror.WECHAT_READER, row, 'file', **options)
+    candidates = [] if data is not None else mirror.reader_media_result(row)[0]
     valid = [p for p in candidates if metadata['md5'] and matches_file(p, metadata)]
     if not valid:
         command = [str(mirror.WECHAT_READER), 'file-resource', '--talker', str(row['talker']),
                    '--local-id', str(row['local_id']), '--server-id', str(row.get('server_id') or 0),
                    '--create-time', str(row.get('create_time') or 0)]
-        pending = file_share(row, with_type=True)['app_type'] == 74
-        if pending and metadata['md5'] and row.get('sender_wxid'):
-            command += ['--pending-file-metadata', json.dumps({**metadata, 'sender_wxid': row['sender_wxid']}, ensure_ascii=False)]
+        pending = bool(options)
+        if pending:
+            command += ['--pending-file-metadata', options['pending_file_metadata']]
         try:
-            result = mirror.subprocess.run(command, cwd=mirror.ROOT, capture_output=True,
-                                           text=True, encoding='utf-8', timeout=45)
-            if result.returncode:
-                raise mirror.CliError('resource_missing: 文件读取失败，请检查读取器扩展及本机下载状态')
-            data = json.loads(result.stdout).get('data', {})
+            if data is None:
+                result = mirror.subprocess.run(command, cwd=mirror.ROOT, capture_output=True,
+                                               text=True, encoding='utf-8', timeout=45)
+                if result.returncode:
+                    raise mirror.CliError('resource_missing: 文件读取失败，请检查读取器扩展及本机下载状态')
+                data = json.loads(result.stdout).get('data', {})
             expected = {'contract': 'file_resource_v1', 'talker': row['talker'],
                         'local_id': int(row['local_id']), 'server_id': int(row.get('server_id') or 0),
                         'create_time': int(row.get('create_time') or 0), 'file': metadata}
@@ -94,15 +105,9 @@ def stage_file(mirror, row):
         raise mirror.CliError('resource_invalid: 文件暂存路径不能指向源文件')
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as target, valid[0].open('rb') as source:
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as target:
             temporary = Path(target.name)
-            remaining = metadata['size'] + 1
-            while remaining:
-                chunk = source.read(min(1024 * 1024, remaining))
-                if not chunk:
-                    break
-                target.write(chunk)
-                remaining -= len(chunk)
+        media_stage.copy(valid[0], temporary, metadata['size'])
         if not matches_file(temporary, metadata):
             raise mirror.CliError('resource_invalid: 文件下载未完成或校验失败')
         os.replace(temporary, path)

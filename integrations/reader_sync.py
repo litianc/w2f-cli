@@ -30,6 +30,8 @@ def register(sub):
     forward.add_argument('--item-path', required=True)
     watch = sub.add_parser('watch-changes', help='Emit DB/WAL change hints without reading chat contents')
     watch.add_argument('--poll-interval', type=float, default=1)
+    watch.add_argument('--profile-mode', choices=('balanced', 'eco', 'fast'), default='balanced')
+    watch.add_argument('--interval', type=float)
     image = sub.add_parser('image-resource', help='Locate one exact local image attachment')
     image.add_argument('--talker', required=True)
     image.add_argument('--local-id', type=int, required=True)
@@ -156,7 +158,46 @@ def source_signature(db):
     return tuple(signature)
 
 
+def vnode_changes(db, args):
+    if __package__:
+        from .kqueue_watch import Epochs, VNodes
+    else:
+        from kqueue_watch import Epochs, VNodes
+    state = Epochs(time.monotonic(), getattr(args, 'profile_mode', 'balanced'),
+                   getattr(args, 'interval', None))
+    paths = [Path(p) for p in db.message_dbs]
+    with closing(VNodes()) as nodes:
+        nodes.bind(paths)
+        previous = source_signature(db)
+        print(json.dumps({'change': True}), flush=True)
+        while True:
+            now = time.monotonic()
+            due = state.reconcile
+            if state.first is not None:
+                quiet, maximum = state.window
+                due = min(due, state.last + quiet, state.first + maximum)
+            events, rebind = nodes.poll(max(0, due - now))
+            now = time.monotonic()
+            full, _, woke = state.check(now, time.time())
+            if rebind or full:
+                nodes.bind(paths)
+            if events or rebind or full:
+                sample = source_signature(db)
+                state.large = any(len(v) == 5 and v[3] > 64 * 1024**2 for v in sample[1::2])
+                if events or woke or rebind or previous != sample:
+                    state.dirty(now)
+                previous = sample
+            if woke or state.due(now):
+                state.start()
+                print(json.dumps({'change': True}), flush=True)
+
+
 def watch_changes(db,args):
+    if sys.platform == 'darwin':
+        try:
+            return vnode_changes(db, args)
+        except (AttributeError, OSError):
+            pass
     previous=None
     while True:
         current=source_signature(db)

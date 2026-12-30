@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from io import BytesIO
 from pathlib import Path
+from integrations import readerd_client as rpc, media_stage
 from PIL import Image
 from agents.media_images import decode_dat, verified_image, ImageResourceError
 
@@ -56,11 +57,13 @@ def stage_image(mirror, config, row, item, *, refresh=False, frozen=None):
              '--server-id',str(row.get('server_id') or 0),'--create-time',str(row['create_time']),
              '--item-path',item['path']]
     try:
-        response=mirror.subprocess.run(command,cwd=mirror.ROOT,capture_output=True,text=True,encoding='utf-8',timeout=60)
-        if response.returncode:
-            if cached:return cached
-            raise mirror.CliError('resource_missing: 转发图片读取失败，请检查读取器扩展及本机下载状态')
-        value=json.loads(response.stdout).get('data',{})
+        value = rpc.lookup(command[0], row, 'forward', item_path=item['path'])
+        if value is None:
+            response=mirror.subprocess.run(command,cwd=mirror.ROOT,capture_output=True,text=True,encoding='utf-8',timeout=60)
+            if response.returncode:
+                if cached:return cached
+                raise mirror.CliError('resource_missing: 转发图片读取失败，请检查读取器扩展及本机下载状态')
+            value=json.loads(response.stdout).get('data',{})
         expected={'contract':'forward_resource_v1','talker':row['talker'],'local_id':int(row['local_id']),
                   'server_id':int(row.get('server_id') or 0),'create_time':int(row['create_time']),
                   'item_path':item['path'],'media':media}
@@ -93,7 +96,7 @@ def stage_image(mirror, config, row, item, *, refresh=False, frozen=None):
                 if frozen and (hashlib.sha256(data).hexdigest()!=frozen['sha256'] or str(path)!=frozen['path']):
                     continue
                 directory.mkdir(parents=True,exist_ok=True,mode=0o700)
-                _write_private(path,data)
+                media_stage.decoded(path, data, source)
                 _write_private(manifest,json.dumps({'media':media,'extension':extension,
                                'sha256':hashlib.sha256(data).hexdigest(),'thumbnail_only':preview}).encode())
                 return str(path),preview

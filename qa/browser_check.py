@@ -227,7 +227,7 @@ def _automatic_original_status(page, fixture):
     register_preview(fixture.store, message['id'], automatic=True)
     page.get_by_role('button', name='失败与补发', exact=True).click()
     _online(page)
-    page.get_by_text(re.compile('已尝试 0/3 次')).wait_for()
+    page.get_by_text(re.compile('已尝试 0/5 次')).wait_for()
     button = page.get_by_role('button', name='等待自动补原图', exact=True)
     _require(button.is_disabled(), 'Automatic task allowed redundant manual submission')
     _require('下次检查' in page.locator('#content').inner_text(), 'Next original-check time was not displayed')

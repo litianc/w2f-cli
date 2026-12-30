@@ -215,10 +215,14 @@ def _fallback(root, source, db, before, wal, state):
 
 
 @contextmanager
-def snapshot(source, root=None, *, allow_copy=True):
+def snapshot(source, root=None, *, allow_copy=True, stats=None):
     root = private(root or root_dir())
     source = Path(source)
     for delay in RETRIES:
+        if stats is not None:
+            stats['snapshot_attempts'] += 1
+            if delay:
+                stats['fence_retries'] += 1
         if delay:
             time.sleep(delay)
         with ExitStack() as stack:

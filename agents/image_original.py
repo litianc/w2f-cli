@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 WAITING = '缩略图已送达；原图尚不可用或解码失败。可在本机微信打开并下载原图'
-AUTO_DELAYS = (30, 120, 600)
+AUTO_DELAYS = (1, 2, 5, 15, 60)
 
 
 def _saved_snapshot(mirror, store, key, receipt):
@@ -197,7 +197,7 @@ def finish_auto_attempt(store, job_id):
         active = job['state'] in {'pending', 'processing'} and job['attempts'] < len(AUTO_DELAYS)
         if job['state'] in {'pending', 'processing'} and not active:
             db.execute("UPDATE media_jobs SET state='manual',error=?,updated_at=? WHERE id=?",
-                       ('自动补原图已尝试 3 次。' + (job['error'] or WAITING), time.time(), job_id))
+                       ('自动补原图已达到重试上限。' + (job['error'] or WAITING), time.time(), job_id))
         value = {'active': active, 'next_attempt_at': time.time() + AUTO_DELAYS[job['attempts']] if active else None}
         db.execute('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                    (key, json.dumps(value)))
@@ -217,20 +217,29 @@ def retry_status(store, job):
             'max_attempts': len(AUTO_DELAYS)}
 
 
-def next_retry_delay(store, binding_id, normal_delay):
+def next_attempt_at(store, job):
+    if job['media_type'] == 'article_cover':
+        return 0  # retire obsolete jobs without attempting delivery
+    if job['media_type'] == 'image_original':
+        status = retry_status(store, job)
+        if status['auto_retry']:
+            return status['next_attempt_at']
+    baseline = store.setting(f'media_retry_base:{job["id"]}')
+    attempts = max(0, job['attempts'] - int(baseline or 0))
+    # Explicit requeue runs immediately, preserving its separate retry budget.
+    index = attempts - 1
+    delay = AUTO_DELAYS[index] if 0 <= index < len(AUTO_DELAYS) else 0
+    return job['updated_at'] + delay
+
+
+def next_retry_delay(store, binding_id, normal_delay=float('inf')):
     """Wake for queued media retries even in a quiet chat."""
     with store.connect() as db:
         jobs = [dict(r) for r in db.execute("""SELECT j.* FROM media_jobs j JOIN messages m ON m.id=j.message_id
                   WHERE m.binding_id=? AND j.state IN ('pending','processing')""", (binding_id,))]
     delay = normal_delay
     for job in jobs:
-        schedule = store.setting(f'image-original-auto:{job["id"]}', {})
-        if schedule.get('active'):
-            due = retry_status(store,job)['next_attempt_at']
-        else:
-            baseline = int(store.setting(f'media_retry_base:{job["id"]}', 0))
-            attempts = max(0, job['attempts'] - baseline)
-            due = job['updated_at'] + (30 if attempts == 1 else 120 if attempts == 2 else 0)
+        due = next_attempt_at(store, job)
         delay = min(delay, max(0, due - time.time()))
     return delay
 
