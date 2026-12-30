@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import socket
 import stat
 import sys
@@ -296,13 +297,39 @@ def safe_code(value):
                               'method_not_found', 'media_invalid', 'reader_error') else 'reader_error'
 
 
+def _wx_cli_shim(reader):
+    """Recognize install_wx_cli_reader's --output under arbitrary names."""
+    path = os.fspath(reader)
+    if not os.path.dirname(path):
+        path = shutil.which(path) or path
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode) or not os.access(path, os.X_OK):
+            return False
+        # Recheck after opening, without blocking if replaced by a FIFO.
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            return b'# w2f wx-cli reader' in os.read(fd, 512).splitlines()[:2]
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
 def native(reader, *, timeout=12, fallback=False):
     """A custom CLI must explicitly select its matching account's socket."""
     runtime = os.environ.get('W2F_READERD_RUNTIME')
-    if sys.platform != 'darwin' or 'wda' in Path(reader).name.lower():
+    if sys.platform != 'darwin':
         return None
-    if not runtime and Path(reader).name != 'rion-wechat-cli' and not (
-            Path(reader).name == 'reader.sh' and Path(reader).is_file()):
+    name = Path(reader).name.lower()
+    if 'wda' in name or (name != 'rion-wechat-cli' and any(
+            tag in name for tag in ('wx_cli_reader', 'wx-cli', 'wechat-cli'))):
+        return None
+    if not runtime and name != 'rion-wechat-cli' and not (
+            name == 'reader.sh' and Path(reader).is_file()):
+        return None
+    if _wx_cli_shim(reader):
         return None
     return Client(Path(runtime or '~/.cache/w2f/readerd').expanduser(), reader, timeout, fallback=fallback)
 

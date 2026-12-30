@@ -314,6 +314,22 @@ class ExternalReader(unittest.TestCase):
         for name in ("file-resource", "voice-resource"):
             self.invoke({}, name, *args, "--create-time", 55, error="unsupported")
 
+    def test_image_resource_only_checks_explicit_nonzero_server_id(self):
+        path = self.root / "local.jpg"
+        path.write_bytes(b"synthetic")
+        item = dict(id=dict(talker=GROUP, local_id=1, server_id_str="123"),
+                    kind="image", create_time=55, images=[dict(path=str(path))])
+        fixture = {"media": [item]}
+        args = ["image-resource", "--talker", GROUP, "--local-id", 1, "--create-time", 55]
+        for server in (None, 0, 123):
+            with self.subTest(server=server):
+                extra = [] if server is None else ["--server-id", server]
+                data = self.invoke(fixture, *args, *extra)
+                self.assertEqual(data["server_id"], server or 0)
+                self.assertEqual(data["resources"], [dict(local_paths=[str(path)], thumbnail_only=False)])
+                self.assertEqual("--server-id-str" in self.calls()[-1], bool(server))
+        self.invoke(fixture, *args, "--server-id", 124, error="source_collision")
+
     def test_errors_are_sanitized_and_never_silent(self):
         args = ["media", "--talker", GROUP, "--local-id", 1]
         for raw, code, rc in (("bad-json", "invalid_response", 0),

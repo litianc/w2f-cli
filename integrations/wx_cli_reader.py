@@ -402,8 +402,7 @@ def media(cli, args):
             and integer(identity.get("local_id"), 1) and identity["local_id"] == args.local_id
             and (not args.server_id or identity.get("server_id_str") == str(args.server_id))
             and (args.command != "image-resource" or (item.get("kind") == "image"
-                 and item.get("create_time") == args.create_time
-                 and identity.get("server_id_str") == str(args.server_id))), "source_collision")
+                 and item.get("create_time") == args.create_time)), "source_collision")
     family = item.get("kind")
     key = {"image": "images", "file": "files", "video": "videos"}.get(family)
     require(key, "unsupported")
