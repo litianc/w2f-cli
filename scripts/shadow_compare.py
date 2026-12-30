@@ -19,10 +19,14 @@ from integrations.shadow_compare import Difference, Peer, Report, number, p0, ru
 
 
 def environment(root):
+    # Hints creates schema/ before the first P0 snapshot. Create its parent with
+    # explicit private permissions even when the caller uses umask 022.
+    scratch = root / 'cli'
+    scratch.mkdir(mode=0o700)
     # Even a CLI wrapper probing native() cannot reach the peer via inherited routing.
     return dict(PATH='/usr/bin:/bin', HOME=str(root), TMPDIR=str(root),
                 XDG_CONFIG_HOME=str(root / 'config'), XDG_CACHE_HOME=str(root / 'cache'),
-                W2F_READERD_DISABLE='1', W2F_SNAPSHOT_DIR=str(root / 'cli'), W2F_READERD_RUNTIME=str(root / 'disabled'),
+                W2F_READERD_DISABLE='1', W2F_SNAPSHOT_DIR=str(scratch), W2F_READERD_RUNTIME=str(root / 'disabled'),
                 PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1')
 
 

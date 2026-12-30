@@ -89,7 +89,11 @@ class Shadow(unittest.TestCase):
 
     def test_p0_is_a_direct_cli_with_private_environment(self):
         from pathlib import Path
-        env = command.environment(Path('fixture'))
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            env = command.environment(Path(tmp))
+            if sys.platform != 'win32':
+                self.assertEqual(Path(env['W2F_SNAPSHOT_DIR']).stat().st_mode & 0o777, 0o700)
         self.assertEqual(env['W2F_READERD_DISABLE'], '1')
         self.assertNotIn('RION_WECHAT_READER_CONFIG', env)
         result = dict(ok=True, data=page(12, 2, False))
