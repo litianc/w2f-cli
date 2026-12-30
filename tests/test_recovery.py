@@ -179,6 +179,14 @@ class OfflineAcceptance(unittest.TestCase):
         self.assertEqual(self.store.get_cursor(),20)
         self.assertEqual(self.store.resolve_sender('demo','wx')['confirmed_name'],'更正姓名')
 
+    def test_daemon_prefetch_accepts_legacy_forward_text_without_kind(self):
+        rows = self.rows(1)
+        rows[0].update(kind_name='forward_chat', forward_items=[dict(sender='fixture', body='hello')])
+        with patch.object(m.rpc, 'native') as native:
+            self.assertEqual(m.recover_once(self.config, self.store, History(rows)), 1)
+            native.return_value.media_batch.assert_not_called()
+        self.assertIn('hello', self.texts()[0])
+
     def test_T53_split_forward_keeps_render_snapshot_after_name_change(self):
         rows=self.rows(2)
         rows[0].update(kind_name='forward_chat',forward_items=[{'sender_id':'wx','sender':'昵称','body':'😀长记录'*4000}])

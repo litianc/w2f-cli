@@ -1324,7 +1324,7 @@ def recover_once(config,store,reader=source_page):
                 elif kind == 'forward_chat':
                     requests.extend(rpc.descriptor(row, 'forward', item_path=path)
                                     for path, part in walk_records(row.get('forward_items') or [])
-                                    if part['kind'] in ('image', 'video'))
+                                    if part.get('kind') in ('image', 'video'))
         with rpc.prefetch(cli, requests):
             for row in batch:
                 check_control(config,store)

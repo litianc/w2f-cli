@@ -115,6 +115,8 @@ python3 scripts/install_reader_sync.py /实际路径/rion_wechat_reader.py
 python3 -m client doctor --check-io
 ```
 
+macOS 上可运行 `python scripts/verify_p1_gates.py --mode quick` 验证五组合成门禁，`--mode full` 默认十万次并发快照。运行 `python scripts/shadow_compare.py` 会创建独立的合成 SQLCipher、UDS 和 P0 CLI 进程，不需账号。真机影子、SMART A/B 和 `W2F_READERD_DISABLE=1` 回退见 [P1 真机验收与 SMART 对照手册](docs/P1-真机验收与SMART对照手册.md)。
+
 需要单独压测时，安装 QA 依赖后在仓库根目录运行 `python3 -m scripts.stress_snapshot_io --rounds 100000`。它会在临时 SQLCipher 库上以每秒 200 条为目标写入，随机交替三种检查点，统计快照重试耗尽次数，并在停写后额外读取一次核对所有序号。
 
 自检退出码 0 且 `ok=true` 表示合成库通过。检查项包括快照目录所在卷的 APFS 克隆能力、读取未合并的 WAL、关闭后数据库字节不变、无共享内存文件及清理成功。`residue` 是启动前发现的快照目录数量，可能包含运行中的读取器。`limited_cache` 表示存在降级缓存。自检仅验证合成库与快照目录同卷，真实源是否跨卷由实际克隆结果决定。Windows 继续使用 WDA，无需运行此检查。

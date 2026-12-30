@@ -25,6 +25,15 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements-qa.txt
+      - name: Run P1 synthetic gates and paired shadow (Darwin APFS and kqueue)
+        if: runner.os == 'macOS'
+        run: |
+          python scripts/verify_p1_gates.py --mode quick
+          python scripts/shadow_compare.py
+          python -m client doctor --check-io
+      - name: Explain platform-specific P1 skips
+        if: runner.os != 'macOS'
+        run: echo "Skipping Darwin APFS, UDS peer identity and kqueue gates. Portable unit tests still run."
       - name: Install FFmpeg (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
