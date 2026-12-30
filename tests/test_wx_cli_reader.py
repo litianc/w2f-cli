@@ -254,7 +254,7 @@ class ExternalReader(unittest.TestCase):
         person, = self.invoke(fixture, "contacts", "--friends-only")["contacts"]
         self.assertEqual((person["alias"], person["display_name"]), ("别名", "好友"))
         chat, = self.invoke(fixture, "contacts", "--groups-only")["contacts"]
-        self.assertEqual(chat["username"], GROUP)
+        self.assertEqual((chat["username"], chat["display_name"]), (GROUP, "群名"))
         del group["nick_name"]
         self.invoke(fixture, *args, error="name_unavailable")
         self.invoke(fixture, "resolve-chat", "--", "--help", error="invalid_argument")

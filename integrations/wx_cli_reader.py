@@ -315,7 +315,13 @@ def directory(cli, group=None, keyword=None):
                 require(value is None or isinstance(value, str))
                 contact[field] = (value or "").strip()
             require(group or contact["type"])
-            contact["display_name"] = contact["display_name"] or contact["nick_name"] or username
+            if contact["type"] == "group":
+                # The wizard lists display_name directly. Don't present a private
+                # remark as the group title even before the user runs a search.
+                contact["display_name"] = contact["nick_name"] or username
+            else:
+                contact["display_name"] = (contact["display_name"] or contact["remark"]
+                                           or contact["nick_name"] or username)
             rows[username] = contact
         require(total is None or (len(rows) < total if more else len(rows) == total), "incomplete")
         if not more:
