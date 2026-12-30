@@ -86,6 +86,7 @@ class MediaConsole(MediaFixture):
         self.assertEqual(self.clear(first, False), dict(deleted=True))
         self.assertEqual({r["binding_id"] for r in self.call("GET", "/delivery", owner)}, {second[4]})
         self.attach(second[0], 1, PNG)
+        self.wait_media_due(second[0])
         self.assertEqual(self.cli(second[0])["media_delivered"], 1)
         self.assertEqual(len(self.uploads(second[2])), 1)
         self.assertFalse(self.uploads(app))
