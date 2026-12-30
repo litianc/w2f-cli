@@ -389,6 +389,7 @@ git diff --check
 - [Agent 运行规范](docs/微信飞书镜像%20Agent%20运行规范.md)
 - [宣传片 Remotion 工程](promo/README.md)
 - [新机器部署前置准备](docs/新机器部署前置准备.md)
+- [macOS 27 + 微信 4.2.x 与 wxkey 接入实操指南](docs/macOS-微信4.2与wxkey接入实操指南.md)
 - [读取器契约](docs/读取器契约.md)
 
 当前文件检查不覆盖 Git 历史。旧历史中仍有早期个人接入记录和配置，公开推送前需清理历史或从脱敏工作树新建公开仓库；项目不会自动推送或重写历史。
