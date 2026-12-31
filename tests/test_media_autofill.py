@@ -500,3 +500,21 @@ class AutoFill(unittest.TestCase):
         self.assertTrue(Path(self.jobs()[0]['staging_path']).exists())
         self.assertFalse(Path(self.jobs()[1]['staging_path']).exists())
         self.assertEqual(self.delay(), float('inf'))
+
+    def test_windows_directory_hint_before_commit_keeps_waiting_on_original_deadline(self):
+        from integrations.queue_wake import QueueWake
+        wake = QueueWake()
+        wake.windows = (object(), object())
+        event = unittest.mock.Mock(WAIT_OBJECT_0=0)
+        event.WaitForMultipleObjects.return_value = 0
+        files = unittest.mock.Mock()
+        modules = {'win32event': event, 'win32file': files}
+        # Unrelated directory notification, early WAL write, then commit.
+        with patch.dict('sys.modules', modules), patch.object(wake, '_committed',
+                side_effect=[False, False, False, True]), patch.object(wake, 'wait') as settle, \
+                patch('integrations.queue_wake.time.monotonic', side_effect=[1, 1, 1, 1.25, 1.25, 1.25]):
+            self.assertTrue(wake._wait_windows(2))
+        waits = [call.args[2] for call in event.WaitForMultipleObjects.call_args_list]
+        self.assertEqual(waits, [2000, 1750])
+        self.assertEqual(files.FindNextChangeNotification.call_count, 2)
+        self.assertEqual(settle.call_count, 2)

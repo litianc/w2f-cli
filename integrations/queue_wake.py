@@ -5,6 +5,7 @@ import os
 import select
 import sys
 import threading
+import time
 
 
 class QueueWake(threading.Event):
@@ -105,19 +106,38 @@ class QueueWake(threading.Event):
                 os.read(fd, 65536)
             return self.notify in ready
         if self.windows:
-            import win32event
-            import win32file
-            ms = win32event.INFINITE if timeout is None else min(0xfffffffe, math.ceil(timeout * 1000))
-            if win32event.WaitForMultipleObjects(self.windows, False, ms) != win32event.WAIT_OBJECT_0:
-                return False
-            win32file.FindNextChangeNotification(self.windows[0])
-        else:
-            # Only unsupported systems or failed native watches need a
-            # bounded control check. Never turn an infinite wait into a poll.
-            self.wait(None if timeout is None else min(.5, timeout))
+            return self._wait_windows(timeout)
+        # Only unsupported systems or failed native watches need a bounded
+        # control check. Never turn an infinite wait into a poll.
+        self.wait(None if timeout is None else min(.5, timeout))
+        return self._committed()
+
+    def _committed(self):
         previous = self.version
         self.version = self.db.execute('PRAGMA data_version').fetchone()[0]
         return self.version != previous
+
+    def _wait_windows(self, timeout):
+        import win32event
+        import win32file
+        deadline = math.inf if timeout is None else time.monotonic() + timeout
+        while not self.is_set():
+            remaining = max(0, deadline - time.monotonic())
+            ms = win32event.INFINITE if math.isinf(remaining) else min(0xfffffffe, math.ceil(remaining * 1000))
+            if win32event.WaitForMultipleObjects(self.windows, False, ms) != win32event.WAIT_OBJECT_0:
+                return self._committed()
+            # Directory notifications can precede the SQLite commit, or
+            # concern an unrelated file. Rearm before reading data_version.
+            # Coalesce a WAL burst once, then block on the same deadline.
+            win32file.FindNextChangeNotification(self.windows[0])
+            if self._committed():
+                return True
+            self.wait(min(.05, max(0, deadline - time.monotonic())))
+            if self._committed():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+        return False
 
     def _close_queue(self):
         if self.queue:
