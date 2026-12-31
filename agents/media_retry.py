@@ -141,7 +141,7 @@ def _file(mirror, config, store, message, row, job):
     indexed = bool(job['parent_id']) and not (
         'wx-cli' in reader or 'wx_cli_reader' in reader or mirror.rpc._wx_cli_shim(reader))
     path, _ = stage_file(mirror, {**row, '_require_completion': meta['app_type'] == 74,
-                                 '_indexed_only': indexed,
+                                 '_indexed_only': indexed, '_file_recheck': True,
                                  '_strict_completion': bool(config.get('_guard') or config.get('resource_roots')),
                                  '_reader': config.get('wechat_reader'),
                                  'resource_roots': config.get('resource_roots')})
@@ -191,7 +191,6 @@ def recover(mirror, config, store, job):
     root = Path(config.get('media_dir') or mirror.MEDIA_DIR).expanduser()
     if root.is_symlink():
         raise ValueError('暂存根目录异常')
-    root = root.resolve()
     row.update(binding_id=message['binding_id'], media_dir=str(root))
     receipt = store.delivery(message['id'], part)
     if receipt and receipt['state'] == 'sent':

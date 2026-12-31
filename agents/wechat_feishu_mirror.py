@@ -549,6 +549,8 @@ def reader_media_result(row: dict[str, Any], *, preview_only: bool = False, forc
     # Rion uses a boolean flag. Its positional chat argument silently accepts
     # a trailing "true", which makes the lookup return an empty resource list.
     cmd = [str(row.get("_reader") or WECHAT_READER), "media", "--talker", talker, "--local-id", local_id, "--include-local-paths"]
+    if row.get('_wda_file'):
+        cmd.append("true")
     server_id = str(row.get("server_id") or "")
     if server_id:
         cmd.extend(["--server-id", server_id])
@@ -568,7 +570,8 @@ def reader_media_result(row: dict[str, Any], *, preview_only: bool = False, forc
     else:
         try:
             proc = subprocess.run(cmd, cwd=ROOT, text=True, encoding="utf-8", capture_output=True, timeout=lookup_timeout(cmd))
-            if proc.returncode == 2 and "--include-local-paths" in proc.stderr and "expected one argument" in proc.stderr:
+            if (not row.get('_wda_file') and proc.returncode == 2
+                    and "--include-local-paths" in proc.stderr and "expected one argument" in proc.stderr):
                 # Older WDA adapters require the explicit value. Keep deployed
                 # Windows readers working until they are updated.
                 legacy = list(cmd)
@@ -1429,7 +1432,7 @@ def _retry_media_jobs(config, store):
 
 
 def expire_failed_media(config,store):
-    root=Path(config.get('media_dir',MEDIA_DIR)).resolve()
+    root=Path(config.get('media_dir',MEDIA_DIR)).expanduser()
     with store.connect() as db:
         jobs=db.execute("SELECT id,staging_path FROM media_jobs WHERE state IN ('failed','placeholder','manual') AND updated_at<? AND staging_path IS NOT NULL",(time.time()-7*86400,)).fetchall()
         for job in jobs:

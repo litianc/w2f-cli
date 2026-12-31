@@ -7,7 +7,7 @@ from pathlib import Path
 from integrations import readerd_client as rpc, media_stage
 
 from integrations.forward_records import parse_record, walk_records
-from integrations.file_messages import matches_file, safe_local
+from integrations.file_messages import matches_file
 from agents import media_retry
 
 
@@ -80,8 +80,8 @@ def stage_video(mirror, config, row, video):
         for resource in resources(mirror, config, row, video):
             for local_path in resource.get('local_paths', []):
                 source = Path(local_path)
-                if (not safe_local(source, config.get('resource_roots'))
-                        or source.resolve().is_relative_to(directory.resolve()) or not matches_file(source, media)):
+                if (not matches_file(source, media, roots=config.get('resource_roots'))
+                        or source.resolve().is_relative_to(directory.resolve())):
                     continue
                 directory.mkdir(parents=True, exist_ok=True, mode=0o700)
                 media_stage.copy(source, path, media['size'])
@@ -104,7 +104,7 @@ def stage_child(mirror, config, row, item, kind):
                 'resource_roots': config.get('resource_roots')}
     for resource in resources(mirror, config, row, item):
         for value in resource.get('local_paths', []):
-            if safe_local(value, config.get('resource_roots')) and matches_file(value, item['media']):
+            if matches_file(value, item['media'], roots=config.get('resource_roots')):
                 return stage_verified(mirror, enriched, Path(value), item['media'],
                                       suffix='-forward-' + item['path']), False
     raise mirror.CliError('resource_missing: 未找到完整转发文件')
@@ -194,8 +194,8 @@ def deliver_media(mirror, config, store, message, row, plan, text_index):
                     quality='thumbnail' if preview else 'original'
                     note='原图未同步，本次补发缩略图' if preview else '已获取原图，本次补发原图'
                     send('-quality-'+quality,['--text',label+'（'+note+'）'])
-            root = Path(config.get('media_dir') or mirror.MEDIA_DIR).expanduser().resolve()
-            if Path(path).is_relative_to(root):
+            root = Path(config.get('media_dir') or mirror.MEDIA_DIR).expanduser()
+            if Path(path).is_relative_to(root) or Path(path).is_relative_to(root.resolve()):
                 media_retry.validate_upload(mirror, args, root, item['media'])
             send('', args)
             store.add_media_job(message['id'], kind, ref, path, 'uploaded')

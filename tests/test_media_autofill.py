@@ -1,5 +1,9 @@
 """Local-only cache, worker deadlines, durable replies and manager fallback."""
 import hashlib
+import io
+import json
+import os
+import sys
 from pathlib import Path
 import tempfile
 import threading
@@ -10,8 +14,8 @@ from unittest.mock import patch
 from agents import file_messages, image_original, manage, media_retry, storage
 from agents import wechat_feishu_mirror as mirror
 from agents.storage import MirrorStore
-from integrations import media_stage
-from integrations.file_messages import file_share, MAX_FILE_BYTES
+from integrations import media_stage, wda_reader
+from integrations.file_messages import file_share, MAX_FILE_BYTES, matches_file, safe_local
 from tests.test_forward_image import IMAGE, image_item
 from tests.test_forward_video import VIDEO, video_item, row as forward_row, SYMLINK_OK
 from tests.test_recovery import History
@@ -29,7 +33,7 @@ class AutoFill(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
+        self.root = Path(tmp.name)
         self.cache = self.root / 'cache'
         self.cache.mkdir()
         self.src = self.cache / 'file'
@@ -133,14 +137,15 @@ class AutoFill(unittest.TestCase):
     def test_timeout_advances_cursor_and_replies_to_first_placeholder_once(self):
         self.config.pop('file_wait_seconds')
         self.deliver(self.row, dict(self.row, local_id=12, kind_name='text', text='next'))
-        self.assertEqual((self.now, len(self.lookups), len(self.sent)), (1005, 10, 2))
+        self.assertEqual((self.now, len(self.lookups), len(self.sent)), (1005, 11, 2))
+        self.assertEqual([t for _, _, t in self.lookups], [1000 + i / 2 for i in range(11)])
         self.assertEqual(self.store.get_cursor(1), 12)
         job = self.jobs()[0]
         self.assertEqual((job['state'], job['parent_id'], job['next_attempt_at']), ('auto', 'om_1', 1035))
         self.assertEqual(self.delay(), 30)
         self.now = 1034.99
         self.retry()
-        self.assertEqual(len(self.lookups), 10)
+        self.assertEqual(len(self.lookups), 11)
         self.now = 1035
         self.retry()
         self.assertEqual(self.delay(), 120)
@@ -150,7 +155,7 @@ class AutoFill(unittest.TestCase):
         self.retry()
         self.deliver(self.row, dict(self.row, local_id=12, kind_name='text', text='next'))
         self.assertEqual(self.uploads, [(DATA, 'om_1')])
-        self.assertEqual((len(self.sent), len(self.lookups)), (3, 12))
+        self.assertEqual((len(self.sent), len(self.lookups)), (3, 13))
         self.assertEqual(self.jobs()[0]['state'], 'uploaded')
         self.assertFalse(Path(self.sent[-1][4]).exists())
         self.assertTrue(self.src.exists())
@@ -415,7 +420,7 @@ class AutoFill(unittest.TestCase):
                                item_path='0', indexed_only=True)
         with patch.object(Path, 'glob', side_effect=AssertionError('no traversal')):
             data = read_forward(reader, database, args)
-            self.assertEqual(data['resources'], [{'local_paths':[str(self.src)]}])
+            self.assertEqual(data['resources'], [{'local_paths':[str(self.src.resolve())]}])
             reader.hardlink_resources.assert_called_once_with(database, {'md5': MD5}, 'file', None, True)
             database.resource_roots = [self.root / 'other']
             self.assertEqual(read_forward(reader, database, args)['resources'], [])
@@ -518,3 +523,184 @@ class AutoFill(unittest.TestCase):
         self.assertEqual(waits, [2000, 1750])
         self.assertEqual(files.FindNextChangeNotification.call_count, 2)
         self.assertEqual(settle.call_count, 2)
+
+    def test_system_aliases_allow_regular_file(self):
+        for base in (('/var/tmp', '/tmp') if sys.platform == 'darwin' else (None,)):
+            with self.subTest(base=base), tempfile.TemporaryDirectory(dir=base) as tmp:
+                path = Path(tmp) / 'fixture'
+                path.write_bytes(DATA)
+                if base:
+                    self.assertNotEqual(path, path.resolve())
+                self.assertTrue(safe_local(path))
+                self.assertTrue(matches_file(path, file_share(self.row)))
+                self.assertTrue(safe_local(path, [tmp]))
+                self.assertTrue(safe_local(path.resolve(), [tmp]))
+
+    def test_configured_alias_allows_only_direct_descendants(self):
+        nested = self.cache / 'nested'
+        nested.mkdir()
+        source = nested / 'fixture'
+        source.write_bytes(DATA)
+        outside = self.root / 'outside'
+        outside.write_bytes(DATA)
+        alias = self.root / 'alias'
+        inner = self.cache / 'inner'
+        escape = self.cache / 'escape'
+        if os.name == 'nt':
+            import _winapi
+            for link, target in ((alias, self.cache), (inner, nested), (escape, self.root)):
+                _winapi.CreateJunction(str(target), str(link))
+                self.addCleanup(link.rmdir)
+        else:
+            alias.symlink_to(self.cache, target_is_directory=True)
+            inner.symlink_to(nested, target_is_directory=True)
+            escape.symlink_to(self.root, target_is_directory=True)
+        for root in (alias, self.cache.resolve()):
+            with self.subTest(root=root.name):
+                self.assertTrue(safe_local(root / 'nested' / 'fixture', [alias]))
+                self.assertTrue(matches_file(root / 'nested' / 'fixture', file_share(self.row), roots=[alias]))
+                self.assertFalse(safe_local(root / 'inner' / 'fixture', [alias]))
+                self.assertFalse(safe_local(root / 'escape' / 'outside', [alias]))
+                self.assertFalse(safe_local(root / 'nested' / '..' / 'nested' / 'fixture', [alias]))
+        self.assertFalse(safe_local(outside, [alias]))
+        self.assertFalse(safe_local('nested/fixture', [alias]))
+        if SYMLINK_OK:
+            self.src.symlink_to(source)
+            self.assertFalse(safe_local(alias / 'file', [alias]))
+            self.assertFalse(safe_local(self.cache.resolve() / 'file', [alias]))
+            self.assertFalse(matches_file(self.src, file_share(self.row)))
+
+    def test_replacement_during_digest_is_rejected(self):
+        self.src.write_bytes(DATA)
+        replacement = self.cache / 'replacement'
+        replacement.write_bytes(DATA)
+        original_stat = os.fstat
+        def swap(fd):
+            opened = original_stat(fd)
+            if os.name == 'nt':
+                # Windows locks open files. Simulate a mismatched open handle.
+                return replacement.stat()
+            replacement.replace(self.src)
+            return opened
+        with patch('integrations.file_messages.os.fstat', side_effect=swap) as stat:
+            self.assertFalse(matches_file(self.src, file_share(self.row)))
+        stat.assert_called_once()
+
+    def assert_direct_upload(self, at):
+        self.assertEqual((self.now, self.uploads, len(self.sent)), (at, [(DATA, 'chat')], 2))
+        job, = self.jobs()
+        self.assertEqual((job['state'], job['parent_id'], job['next_attempt_at']), ('uploaded', None, None))
+        self.assertIsNone(self.store.delivery(job['message_id'], 'fallback'))
+        self.assertEqual(self.store.delivery(job['message_id'], 'media')['feishu_message_id'], 'om_2')
+        self.assertEqual(self.store.get_cursor(1), 11)
+
+    def setup_wda(self, found):
+        self.config.update(wechat_reader='wda_reader.cmd', file_wait_seconds=5)
+        cache = patch.dict(os.environ, W2F_WDA_CACHE=str(self.cache))
+        cache.start()
+        self.addCleanup(cache.stop)
+        self.mock(wda_reader, 'WDA_BASE', 'http://127.0.0.1:0')
+        commands, requests = [], []
+        def http(request, **kwargs):
+            path = request.selector.split('?')[0]
+            requests.append((self.now, path))
+            self.assertNotIn('fetch_remote', request.selector)
+            if path == '/api/chat/messages':
+                row = dict(localId=11, serverId=911, type=(6 << 32) | 49, fileMd5=MD5, imageMd5=MD5)
+                return io.BytesIO(json.dumps({'messages': [row]}).encode())
+            self.assertEqual(path, f'/api/media/resource/{MD5}')
+            result = io.BytesIO(DATA if found else b'')
+            result.headers = {}
+            result.status = 200 if found else 404
+            return result
+        def run(cmd, **kwargs):
+            commands.append((self.now, cmd[1]))
+            if cmd[1] == 'file-resource':
+                return SimpleNamespace(returncode=2, stderr='unsupported')
+            args = wda_reader.build_parser().parse_args(cmd[1:])
+            return SimpleNamespace(returncode=0, stdout=json.dumps(args.handler(args)))
+        self.mock(wda_reader.urllib.request, 'urlopen', http)
+        self.mock(mirror.subprocess, 'run', unittest.mock.Mock(side_effect=run))
+        self.mock(mirror.rpc, 'lookup', unittest.mock.Mock(side_effect=AssertionError('unexpected RPC')))
+        self.mock(wda_reader, '_cached_file', unittest.mock.Mock(side_effect=AssertionError('directory scan')))
+        def check():
+            self.assertEqual(commands, [(1000, 'media')])
+            self.assertEqual(requests, [(1000, '/api/chat/messages'), (1000, f'/api/media/resource/{MD5}')])
+        return check
+
+    def test_wda_first_hit_sends_file_once(self):
+        check = self.setup_wda(True)
+        self.deliver()
+        check()
+        self.assert_direct_upload(1000)
+
+    def test_wda_miss_wait_and_auto_retry_are_local(self):
+        check = self.setup_wda(False)
+        self.deliver()
+        check()
+        self.assertEqual((self.now, self.uploads, len(self.sent)), (1005, [], 1))
+        self.assertEqual((self.jobs()[0]['parent_id'], self.delay()), ('om_1', 30))
+        self.now += 30
+        self.retry()
+        check()
+        self.assertEqual((self.delay(), self.uploads), (120, []))
+        (self.cache / f'{MD5}.bin').write_bytes(DATA)
+        self.now += 120
+        self.retry()
+        check()
+        self.assertEqual((self.uploads, self.jobs()[0]['state']), ([(DATA, 'om_1')], 'uploaded'))
+
+    def test_wda_restart_during_wait_keeps_local_probes(self):
+        check = self.setup_wda(False)
+        self.config['_guard'] = True
+        self.sleep_hook = lambda: self.store.set_control(1, 'stopped')
+        with self.assertRaises(mirror.ControlChanged):
+            self.deliver()
+        check()
+        self.assertEqual((self.now, self.sent, self.store.get_cursor(1)), (1000.5, [], 10))
+        self.store.set_control(1, 'running')
+        self.sleep_hook = None
+        self.store = MirrorStore(self.store.path)
+        self.deliver()
+        check()
+        self.assertEqual((self.now, self.uploads, len(self.sent)), (1005, [], 1))
+
+    def test_wda_pending_file_never_uses_unverified_cache(self):
+        self.setup_wda(True)
+        (self.cache / f'{MD5}.bin').write_bytes(DATA)
+        self.deliver(dict(self.row, text=SHARE.replace('<type>6', '<type>74')))
+        self.retry()
+        self.assertEqual((self.now, self.uploads, len(self.sent)), (1000, [], 1))
+        self.assertEqual(self.jobs()[0]['parent_id'], 'om_1')
+        self.assertFalse(mirror.subprocess.run.called)
+
+    def schedule_window_tail_file(self, path):
+        def sleep(seconds):
+            self.assertGreater(seconds, 0)
+            wake = self.now + seconds
+            if self.now < 1004.6 <= wake:
+                self.now = 1004.6
+                path.write_bytes(DATA)
+            self.now = wake
+        self.mock(file_messages.time, 'sleep', sleep)
+
+    def test_wda_window_tail_uses_only_local_cache(self):
+        check = self.setup_wda(False)
+        self.schedule_window_tail_file(self.cache / f'{MD5}.bin')
+        self.deliver()
+        check()
+        self.assert_direct_upload(1005)
+
+    def test_window_tail_hit_sends_without_placeholder(self):
+        self.config.update(file_wait_seconds=5)
+        self.schedule_window_tail_file(self.src)
+        self.deliver()
+        self.assert_direct_upload(1005)
+        self.assertEqual([t for _, _, t in self.lookups], [1000 + i / 2 for i in range(11)])
+
+    def test_stop_takes_priority_over_window_tail_probe(self):
+        self.config.update(file_wait_seconds=5, _guard=True)
+        self.sleep_hook = lambda: self.store.set_control(1, 'stopped') if self.now == 1005 else None
+        with self.assertRaises(mirror.ControlChanged):
+            self.deliver()
+        self.assertEqual((self.now, len(self.lookups), self.sent, self.store.get_cursor(1)), (1005, 10, [], 10))

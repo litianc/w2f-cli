@@ -327,6 +327,16 @@ CONTENT_TYPES = {
 }
 
 
+def cache_root() -> Path:
+    return Path(os.environ.get("W2F_WDA_CACHE", str(Path.home() / ".local/share/w2f-cli/wda-cache")))
+
+
+def file_cache_paths(digest: str):
+    """Exact paths the WDA adapter can write for a file resource."""
+    root = cache_root()
+    return (root / f"{digest}{suffix}" for suffix in (".bin", *CONTENT_TYPES.values()))
+
+
 def fetch_media(path: str, **params) -> tuple[bytes, str] | None:
     """Download decrypted media bytes; None on 404/absent resource."""
     query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
@@ -353,6 +363,28 @@ def _media_result(target: Path, thumbnail_only: bool) -> dict:
     return {"ok": True, "data": {"resources": [resource]}}
 
 
+def _file_media(digest: str) -> dict:
+    missing = {"ok": True, "data": {"resources": []}}
+    if not re.fullmatch(r"[0-9a-f]{32}", digest):
+        return missing
+    for path in file_cache_paths(digest):
+        if not path.is_symlink() and path.is_file() and path.stat().st_size:
+            return _media_result(path, False)
+    fetched = fetch_media(f"/api/media/resource/{digest}")
+    if not fetched or not fetched[0] or hashlib.md5(fetched[0]).hexdigest() != digest:
+        return missing
+    payload, content_type = fetched
+    target = cache_root() / f"{digest}{CONTENT_TYPES.get(content_type, '.bin')}"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Never overwrite an existing file or follow a dangling link.
+    try:
+        with target.open("xb") as stream:
+            stream.write(payload)
+    except FileExistsError:
+        return missing
+    return _media_result(target, False)
+
+
 def cmd_media(args: argparse.Namespace) -> dict:
     """Real local file for one message's media, per the HTTP-staging route.
 
@@ -375,6 +407,9 @@ def cmd_media(args: argparse.Namespace) -> dict:
     base = wda_type & 0xFFFFFFFF
     server_id = str(message.get("serverId") or args.server_id or "")
     attempts: list[tuple[str, dict, str, bool]] = []
+    if message.get("fileMd5") or (base == 49 and wda_type >> 32 == 6):
+        # File previews must never trigger an image or remote-original lookup.
+        return _file_media(str(message.get("fileMd5") or "").lower())
     if message.get("imageMd5"):
         md5 = message["imageMd5"]
         attempts.append(("/api/chat/media/image",
@@ -388,12 +423,10 @@ def cmd_media(args: argparse.Namespace) -> dict:
     if message.get("videoMd5"):
         attempts.append(("/api/chat/media/video", {"md5": message["videoMd5"], "username": talker,
                                                    "server_id": server_id or None}, message["videoMd5"], False))
-    if message.get("fileMd5"):
-        attempts.append((f"/api/media/resource/{message['fileMd5']}", {}, message["fileMd5"], False))
     if base == 34 and server_id.isdigit():
         attempts.append(("/api/chat/media/voice", {"server_id": int(server_id)}, f"voice-{server_id}", False))
 
-    root = Path(os.environ.get("W2F_WDA_CACHE", str(Path.home() / ".local/share/w2f-cli/wda-cache")))
+    root = cache_root()
     root.mkdir(parents=True, exist_ok=True)
     for path, params, cache_key, thumbnail_only in attempts:
         is_emoji = path == "/api/chat/media/emoji" and bool(re.fullmatch(r"[0-9a-f]{32}", cache_key))

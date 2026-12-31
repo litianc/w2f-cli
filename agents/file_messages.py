@@ -60,12 +60,16 @@ def stage_initial(mirror, store, message, row, *, config=None):
         wait = 0
     row = {**row, '_require_completion': metadata['app_type'] == 74,
            '_strict_completion': bool(config.get('_guard') or config.get('resource_roots'))}
+    if receipt or config.get('_retry_media'):
+        row['_file_recheck'] = True
     if wait:
         key = f'file-grace:{message["id"]}'
         expires = store.setting(key)
         if expires is None:
             expires = time.time() + wait
             store.save_setting(key, expires)
+        else:
+            row['_file_recheck'] = True
         deadline = time.monotonic() + min(wait, max(0, expires - time.time()))
         if deadline > time.monotonic():
             row['_file_lookup_deadline'] = deadline
@@ -89,8 +93,12 @@ def stage_initial(mirror, store, message, row, *, config=None):
                 raise
             time.sleep(min(0.5, remaining))
             mirror.check_control(config, store)
+            row['_file_recheck'] = True
             if time.monotonic() >= deadline:
-                raise
+                # Probe once after the final sleep, with a bounded lookup even
+                # if the scheduler woke us slightly after the grace deadline.
+                wait = 0
+                row['_file_lookup_deadline'] = time.monotonic() + 0.1
 
 
 def pending_options(row):
@@ -101,12 +109,13 @@ def pending_options(row):
 
 
 def stage_file(mirror, row):
-    metadata = file_share(row)
+    metadata = file_share(row, with_type=True)
     if not metadata or not metadata['size'] or not metadata['md5']:
         raise mirror.CliError('resource_invalid: 文件缺少可靠的大小或摘要')
     if metadata['size'] > MAX_FILE_BYTES:
         raise mirror.CliError('resource_too_large: 文件超过 100 MB，等待人工处理')
-    options = pending_options(row)
+    app_type = metadata.pop('app_type')
+    options = pending_options(row) if app_type == 74 else {}
     reader = row.get('_reader') or mirror.WECHAT_READER
     roots = row.get('resource_roots')
     def timeout():
@@ -114,19 +123,28 @@ def stage_file(mirror, row):
         if remaining <= 0:
             raise mirror.CliError('resource_missing: 等待文件超时')
         return min(12, remaining)
-    try:
-        data = rpc.lookup(reader, row, 'file', timeout=timeout(), **options)
-    except rpc.RPCError:
-        raise mirror.CliError('resource_missing: 文件读取器暂未返回可用资源') from None
-    # Type 74 needs evidence from the exact completion contract. Never ask
-    # HTTP-backed WDA media to fetch an attachment on a cache miss.
     require_completion = row.get('_require_completion') or int(row.get('local_type') or 0) >> 32 == 74
+    wda = Path(str(reader).replace('\\', '/')).stem.lower().replace('-', '_') in {'wda', 'wda_reader'}
     candidates = []
-    if (data is None and not require_completion and not row.get('_indexed_only')
-            and 'wda' not in str(reader).lower()):
-        candidates = mirror.reader_media_result(row)[0]
-    valid = [p for p in candidates if safe_local(p, roots) and matches_file(p, metadata)]
-    if not valid:
+    if wda:
+        # WDA has no file-resource or completion contract. Only the initial
+        # type-6 probe may invoke media. All subsequent probes stay local.
+        if require_completion or app_type != 6:
+            raise mirror.CliError('resource_missing: 文件尚未完成')
+        if row.get('_indexed_only') or row.get('_file_recheck'):
+            from integrations.wda_reader import file_cache_paths
+            candidates = file_cache_paths(metadata['md5'])
+        else:
+            candidates = mirror.reader_media_result({**row, '_wda_file': True})[0]
+    else:
+        try:
+            data = rpc.lookup(reader, row, 'file', timeout=timeout(), **options)
+        except rpc.RPCError:
+            raise mirror.CliError('resource_missing: 文件读取器暂未返回可用资源') from None
+        if data is None and not require_completion and not row.get('_indexed_only'):
+            candidates = mirror.reader_media_result(row)[0]
+    valid = [p for p in candidates if matches_file(p, metadata, roots=roots)]
+    if not valid and not wda:
         command = [str(reader), 'file-resource', '--talker', str(row['talker']),
                    '--local-id', str(row['local_id']), '--server-id', str(row.get('server_id') or 0),
                    '--create-time', str(row.get('create_time') or 0)]
@@ -161,12 +179,12 @@ def stage_file(mirror, row):
             if roots is None:
                 roots = data.get('resource_roots')
             valid = [Path(p) for r in data.get('resources', []) for p in r.get('local_paths', [])
-                     if safe_local(p, roots) and matches_file(Path(p), metadata)]
+                     if matches_file(p, metadata, roots=roots)]
         except (OSError, ValueError, TypeError, AttributeError, mirror.subprocess.TimeoutExpired):
             raise mirror.CliError('resource_missing: 文件读取失败或超时') from None
     if not valid:
         raise mirror.CliError('resource_missing: 本机未找到完整文件，请在微信中下载后重试')
-    return stage_verified(mirror, row, valid[0], metadata), False
+    return stage_verified(mirror, {**row, 'resource_roots': roots}, valid[0], metadata), False
 
 
 def stage_verified(mirror, row, source, metadata, *, suffix=''):

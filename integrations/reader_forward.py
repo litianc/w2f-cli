@@ -17,7 +17,7 @@ MAX_VIDEO_BYTES = MAX_FILE_BYTES
 
 def image_candidates(reader, db, talker, media, *, indexed_only=False):
     """Encrypted cache files are candidates, verified after decoding by worker."""
-    roots = [Path(root).resolve() for root in db.resource_roots]
+    roots = [Path(root) for root in db.resource_roots]
     group = hashlib.md5(talker.encode()).hexdigest()
     resources, seen = [], set()
     for descriptor, preview in ((media,False),(media.get('thumbnail') or {},True)):
@@ -88,9 +88,9 @@ def read_forward(reader, db, args):
     if selected['kind'] in {'video', 'file'} and media.get('md5') and 0 < media.get('size', 0) <= MAX_VIDEO_BYTES:
         details = reader.hardlink_resources(db, {'md5':media['md5']}, selected['kind'], None, True)
         candidates = [Path(p) for detail in details for p in detail.get('local_paths', [])]
-        roots = [Path(root).resolve() for root in db.resource_roots]
+        roots = [Path(root) for root in db.resource_roots]
         def accept(path):
-            return (safe_local(path, roots) and matches_file(path, media))
+            return matches_file(path, media, roots=roots)
         paths = [str(p.resolve()) for p in candidates if accept(p)]
         if not paths and not indexed_only and selected['kind'] == 'video':
             # macOS stores attachments opened within a merged forward in Rec.

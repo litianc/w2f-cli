@@ -3,10 +3,10 @@ import json
 from pathlib import Path
 try:
     from .reader_sync import connection
-    from .file_messages import file_share, matches_file, safe_local
+    from .file_messages import file_share, matches_file
 except ImportError:
     from reader_sync import connection
-    from file_messages import file_share, matches_file, safe_local
+    from file_messages import file_share, matches_file
 
 
 def read_file(reader, db, args):
@@ -69,13 +69,12 @@ def read_file(reader, db, args):
     # filename OR branch when we have a digest for this exact message.
     if metadata['md5'] and (not getattr(args, 'pending_file_metadata', None) or completion_verified):
         candidates = reader.hardlink_resources(db, {'md5': metadata['md5']}, 'file', None, True)
-        roots = [Path(p).resolve() for p in db.resource_roots]
+        roots = [Path(p) for p in db.resource_roots]
         seen = set()
         for resource in candidates:
             for value in resource.get('local_paths', []):
                 path = Path(value)
-                if (path in seen or not safe_local(path, roots)
-                        or not matches_file(path, metadata)):
+                if path in seen or not matches_file(path, metadata, roots=roots):
                     continue
                 seen.add(path)
                 resources.append({'local_paths': [str(path)], 'file_name': metadata['name']})

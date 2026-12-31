@@ -45,30 +45,49 @@ def safe_filename(name):
     return stem + dot + suffix
 
 
+def _linked(path):
+    info = path.lstat()
+    return (stat.S_ISLNK(info.st_mode)
+            or bool(getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
 def safe_local(path, roots=None):
-    """Require an absolute regular path without traversal or symlink components."""
+    """Trust only the configured root alias, never a link beneath it."""
     try:
         path = Path(path)
         if not path.is_absolute() or '..' in path.parts:
             return False
-        if roots is not None:
-            if not isinstance(roots, (list, tuple)) or not any(
-                    path.is_relative_to(Path(root)) and path.resolve().is_relative_to(Path(root).resolve())
-                    for root in roots):
-                return False
-        return (not path.is_symlink() and path.is_file()
-                and not any(p.is_symlink() or getattr(p, 'is_junction', lambda: False)()
-                            for p in path.parents))
+        if roots is None:
+            # Unscoped POSIX paths may have system aliases such as /var and /tmp.
+            return (not _linked(path) and path.is_file()
+                    and (os.name != 'nt' or not any(_linked(p) for p in path.parents)))
+        if not isinstance(roots, (list, tuple)):
+            return False
+        for value in roots:
+            root = Path(value)
+            if not root.is_absolute() or '..' in root.parts:
+                continue
+            canonical = root.resolve()
+            for prefix in (root, canonical):
+                if not path.is_relative_to(prefix) or path == prefix:
+                    continue
+                current = prefix
+                for part in path.relative_to(prefix).parts:
+                    current /= part
+                    if _linked(current):
+                        return False
+                return path.is_file() and path.resolve(strict=True).is_relative_to(canonical)
+        return False
     except (OSError, RuntimeError, TypeError, ValueError):
         return False
 
 
-def matches_file(path, metadata):
+def matches_file(path, metadata, *, roots=None):
     try:
         path = Path(path)
         size, digest = metadata['size'], metadata['md5']
         if (type(size) is not int or not 0 < size <= MAX_FILE_BYTES
-                or not re.fullmatch('[a-f0-9]{32}', digest) or not safe_local(path)):
+                or not re.fullmatch('[a-f0-9]{32}', digest) or not safe_local(path, roots)):
             return False
         flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
         with os.fdopen(os.open(path, flags), 'rb') as source:
@@ -86,6 +105,6 @@ def matches_file(path, metadata):
             after = path.stat()
             return (computed.hexdigest() == digest and os.path.samestat(before, after)
                     and after.st_size == size and before.st_mtime_ns == after.st_mtime_ns
-                    and not path.is_symlink())
+                    and safe_local(path, roots))
     except (OSError, TypeError, KeyError, ValueError):
         return False
