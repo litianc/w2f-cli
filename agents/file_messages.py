@@ -1,17 +1,21 @@
 """Validated file staging and explicit recovery of legacy title-only messages."""
 import hashlib
 import json
+import math
 import os
 import tempfile
 import time
 from pathlib import Path
 from integrations import readerd_client as rpc, media_stage
 
-from integrations.file_messages import MAX_FILE_BYTES, file_share, matches_file, safe_filename
+from integrations.file_messages import MAX_FILE_BYTES, file_share, matches_file, safe_filename, safe_local
 
 
 def staging_directory(mirror, row):
-    root = Path(row.get('media_dir') or mirror.MEDIA_DIR).expanduser().resolve()
+    root = Path(row.get('media_dir') or mirror.MEDIA_DIR).expanduser()
+    if root.is_symlink():
+        raise mirror.CliError('resource_invalid: 文件暂存根目录异常')
+    root = root.resolve()
     namespace = f"{row.get('binding_id', 1)}-" + hashlib.sha256(str(row['talker']).encode()).hexdigest()[:16]
     directory = root / f"{namespace}-{int(row['local_id'])}-file"
     if directory.is_symlink() or directory.resolve().parent != root:
@@ -42,13 +46,51 @@ def update_rejected_path(store, message_id, part, path):
             db.execute("UPDATE deliveries SET payload_json=? WHERE message_id=? AND part=? AND state='pending' AND attempted_at IS NULL", (json.dumps(args, ensure_ascii=False), message_id, part))
 
 
-def stage_initial(mirror, store, message, row):
-    path = saved_upload(mirror, row, store.delivery(message['id'], 'media'))
-    if not path:
-        path, _ = mirror.stage_media(row, 'file')
-        if path:
+def stage_initial(mirror, store, message, row, *, config=None):
+    config = config or {}
+    receipt = store.delivery(message['id'], 'media')
+    path = saved_upload(mirror, row, receipt)
+    if path:
+        return path, False
+    metadata = file_share(row, with_type=True)
+    wait = config.get('file_wait_seconds', 5)
+    if type(wait) not in (float, int) or not 0 <= wait <= 60:
+        wait = 5
+    if metadata['app_type'] != 6 or receipt or config.get('_retry_media'):
+        wait = 0
+    row = {**row, '_require_completion': metadata['app_type'] == 74,
+           '_strict_completion': bool(config.get('_guard') or config.get('resource_roots'))}
+    if wait:
+        key = f'file-grace:{message["id"]}'
+        expires = store.setting(key)
+        if expires is None:
+            expires = time.time() + wait
+            store.save_setting(key, expires)
+        deadline = time.monotonic() + min(wait, max(0, expires - time.time()))
+        if deadline > time.monotonic():
+            row['_file_lookup_deadline'] = deadline
+        else:
+            wait = 0
+    mirror.check_control(config, store)
+    while True:
+        try:
+            path, _ = mirror.stage_media(row, 'file')
+            mirror.check_control(config, store)
+            if not path:
+                raise mirror.CliError('resource_missing: 本机尚无完整文件')
             update_rejected_path(store, message['id'], 'media', path)
-    return path, False
+            return path, False
+        except mirror.CliError as exc:
+            mirror.check_control(config, store)
+            if not wait or not str(exc).startswith('resource_missing'):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(0.5, remaining))
+            mirror.check_control(config, store)
+            if time.monotonic() >= deadline:
+                raise
 
 
 def pending_options(row):
@@ -60,16 +102,32 @@ def pending_options(row):
 
 def stage_file(mirror, row):
     metadata = file_share(row)
-    if not metadata or not metadata['size']:
-        raise mirror.CliError('resource_invalid: 文件缺少可靠的大小信息')
+    if not metadata or not metadata['size'] or not metadata['md5']:
+        raise mirror.CliError('resource_invalid: 文件缺少可靠的大小或摘要')
     if metadata['size'] > MAX_FILE_BYTES:
         raise mirror.CliError('resource_too_large: 文件超过 100 MB，等待人工处理')
     options = pending_options(row)
-    data = rpc.lookup(mirror.WECHAT_READER, row, 'file', **options)
-    candidates = [] if data is not None else mirror.reader_media_result(row)[0]
-    valid = [p for p in candidates if metadata['md5'] and matches_file(p, metadata)]
+    reader = row.get('_reader') or mirror.WECHAT_READER
+    roots = row.get('resource_roots')
+    def timeout():
+        remaining = row.get('_file_lookup_deadline', math.inf) - time.monotonic()
+        if remaining <= 0:
+            raise mirror.CliError('resource_missing: 等待文件超时')
+        return min(12, remaining)
+    try:
+        data = rpc.lookup(reader, row, 'file', timeout=timeout(), **options)
+    except rpc.RPCError:
+        raise mirror.CliError('resource_missing: 文件读取器暂未返回可用资源') from None
+    # Type 74 needs evidence from the exact completion contract. Never ask
+    # HTTP-backed WDA media to fetch an attachment on a cache miss.
+    require_completion = row.get('_require_completion') or int(row.get('local_type') or 0) >> 32 == 74
+    candidates = []
+    if (data is None and not require_completion and not row.get('_indexed_only')
+            and 'wda' not in str(reader).lower()):
+        candidates = mirror.reader_media_result(row)[0]
+    valid = [p for p in candidates if safe_local(p, roots) and matches_file(p, metadata)]
     if not valid:
-        command = [str(mirror.WECHAT_READER), 'file-resource', '--talker', str(row['talker']),
+        command = [str(reader), 'file-resource', '--talker', str(row['talker']),
                    '--local-id', str(row['local_id']), '--server-id', str(row.get('server_id') or 0),
                    '--create-time', str(row.get('create_time') or 0)]
         pending = bool(options)
@@ -78,10 +136,12 @@ def stage_file(mirror, row):
         try:
             if data is None:
                 result = mirror.subprocess.run(command, cwd=mirror.ROOT, capture_output=True,
-                                               text=True, encoding='utf-8', timeout=45)
+                                               text=True, encoding='utf-8', timeout=timeout())
                 if result.returncode:
                     raise mirror.CliError('resource_missing: 文件读取失败，请检查读取器扩展及本机下载状态')
                 data = json.loads(result.stdout).get('data', {})
+            if data.get('missing'):
+                raise mirror.CliError('resource_missing: 本机尚无完整文件')
             expected = {'contract': 'file_resource_v1', 'talker': row['talker'],
                         'local_id': int(row['local_id']), 'server_id': int(row.get('server_id') or 0),
                         'create_time': int(row.get('create_time') or 0), 'file': metadata}
@@ -90,33 +150,57 @@ def stage_file(mirror, row):
             if (data.get('source_server_id', expected['server_id']) != expected['server_id']
                     and not (pending and data.get('completion_verified') is True)):
                 raise mirror.CliError('resource_invalid: 文件完成状态未经核验')
+            if require_completion and data.get('completion_verified') is True and not data.get('source_server_id', expected['server_id']):
+                raise mirror.CliError('resource_invalid: 文件完成记录缺少服务器编号')
+            if require_completion and (not pending or data.get('completion_verified') is not True):
+                # Old v1 readers omit both completion fields for a same-id
+                # completed file. Explicit pending/negative evidence wins.
+                if (row.get('_strict_completion') or 'completion_verified' in data or 'source_server_id' in data or not pending
+                        or not expected['server_id'] or int(row.get('local_type') or 0) >> 32 == 74):
+                    raise mirror.CliError('resource_missing: 文件尚未完成')
+            if roots is None:
+                roots = data.get('resource_roots')
             valid = [Path(p) for r in data.get('resources', []) for p in r.get('local_paths', [])
-                     if matches_file(Path(p), metadata)]
-        except (OSError, ValueError, mirror.subprocess.TimeoutExpired):
+                     if safe_local(p, roots) and matches_file(Path(p), metadata)]
+        except (OSError, ValueError, TypeError, AttributeError, mirror.subprocess.TimeoutExpired):
             raise mirror.CliError('resource_missing: 文件读取失败或超时') from None
     if not valid:
         raise mirror.CliError('resource_missing: 本机未找到完整文件，请在微信中下载后重试')
+    return stage_verified(mirror, row, valid[0], metadata), False
+
+
+def stage_verified(mirror, row, source, metadata, *, suffix=''):
     directory = staging_directory(mirror, row)
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if suffix:
+        directory = directory.with_name(directory.name + suffix)
+        if directory.is_symlink() or directory.resolve().parent != directory.parent:
+            raise mirror.CliError('resource_invalid: 文件暂存目录异常')
+    try:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError:
+        raise mirror.CliError('resource_missing: 文件暂存目录不可用') from None
     # Preserve the original name for Feishu, while isolating equal names from
     # different groups/messages and retaining bytes for uncertain-send retries.
     path = directory / safe_filename(metadata['name'])
-    if path.is_symlink() or path.resolve() == valid[0].resolve():
+    if (path.is_symlink() or not safe_local(source, row.get('resource_roots'))
+            or source.resolve().is_relative_to(directory.parent)):
         raise mirror.CliError('resource_invalid: 文件暂存路径不能指向源文件')
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=directory, delete=False) as target:
             temporary = Path(target.name)
-        media_stage.copy(valid[0], temporary, metadata['size'])
+        media_stage.copy(source, temporary, metadata['size'])
         if not matches_file(temporary, metadata):
             raise mirror.CliError('resource_invalid: 文件下载未完成或校验失败')
         os.replace(temporary, path)
-    except OSError:
+        if not matches_file(path, metadata):
+            raise mirror.CliError('resource_invalid: 暂存文件已变化')
+    except (OSError, OverflowError):
         raise mirror.CliError('resource_missing: 文件暂存失败') from None
     finally:
         if temporary:
             temporary.unlink(missing_ok=True)
-    return str(path), False
+    return str(path)
 
 
 def repair_parent(db, message_id, metadata):
@@ -152,34 +236,6 @@ def register_historical(store, message_id):
 
 
 def recover(mirror, config, store, job):
-    with store.connect() as db:
-        message = db.execute('SELECT * FROM messages WHERE id=? AND binding_id=?',
-                             (job['message_id'], config['binding_id'])).fetchone()
-    if not message:
-        raise mirror.DeliveryUncertain('文件补发与绑定不一致')
-    message = dict(message)
-    row = json.loads(message['payload_json'])
-    if row.get('talker') != config['wechat_talker'] or not file_share(row):
-        raise mirror.DeliveryUncertain('文件源消息身份不匹配')
-    try:
-        with store.connect() as db:
-            parent = repair_parent(db, message['id'], file_share(row))
-    except ValueError as exc:
-        raise mirror.DeliveryUncertain(str(exc)) from None
-    receipt = store.delivery(message['id'], 'file-attachment')
-    path = None
-    if not receipt or receipt['state'] != 'sent':
-        enriched = {**row, 'binding_id': config['binding_id'],
-                    'media_dir': config.get('media_dir', str(mirror.MEDIA_DIR))}
-        path = saved_upload(mirror, enriched, receipt)
-        if not path:
-            try:
-                path, _ = stage_file(mirror, enriched)
-            finally:
-                mirror.check_control(config, store)
-            update_rejected_path(store, message['id'], 'file-attachment', path)
-        mirror.send_part(config, store, message, 'file-attachment',
-                         ['+messages-reply', '--message-id', parent['feishu_message_id'], '--file', path])
-    with store.connect() as db:
-        db.execute("UPDATE media_jobs SET state='uploaded',error=NULL,attempts=attempts+1,updated_at=? WHERE id=?", (time.time(), job['id']))
-    mirror.cleanup_staged(path)
+    # Compatibility entry point for callers repairing historical titles.
+    from agents.media_retry import recover as recover_attachment
+    return recover_attachment(mirror, config, store, dict(job))

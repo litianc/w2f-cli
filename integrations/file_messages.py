@@ -1,6 +1,9 @@
 """Structured metadata for ordinary WeChat file shares (including type 74)."""
 import hashlib
 import re
+import os
+import stat
+from pathlib import Path
 import xml.etree.ElementTree as ET
 
 MAX_FILE_BYTES = 100 * 1024 * 1024
@@ -42,18 +45,47 @@ def safe_filename(name):
     return stem + dot + suffix
 
 
+def safe_local(path, roots=None):
+    """Require an absolute regular path without traversal or symlink components."""
+    try:
+        path = Path(path)
+        if not path.is_absolute() or '..' in path.parts:
+            return False
+        if roots is not None:
+            if not isinstance(roots, (list, tuple)) or not any(
+                    path.is_relative_to(Path(root)) and path.resolve().is_relative_to(Path(root).resolve())
+                    for root in roots):
+                return False
+        return (not path.is_symlink() and path.is_file()
+                and not any(p.is_symlink() or getattr(p, 'is_junction', lambda: False)()
+                            for p in path.parents))
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 def matches_file(path, metadata):
     try:
-        if path.is_symlink() or not path.is_file() or not 0 < metadata['size'] <= MAX_FILE_BYTES:
+        path = Path(path)
+        size, digest = metadata['size'], metadata['md5']
+        if (type(size) is not int or not 0 < size <= MAX_FILE_BYTES
+                or not re.fullmatch('[a-f0-9]{32}', digest) or not safe_local(path)):
             return False
-        if path.stat().st_size != metadata['size']:
-            return False
-        if metadata['md5']:
-            digest = hashlib.md5()
-            with path.open('rb') as source:
-                for chunk in iter(lambda: source.read(1024 * 1024), b''):
-                    digest.update(chunk)
-            return digest.hexdigest() == metadata['md5']
-        return True
-    except OSError:
+        flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        with os.fdopen(os.open(path, flags), 'rb') as source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_size != size:
+                return False
+            computed = hashlib.md5()
+            remaining = size
+            while remaining:
+                chunk = source.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    return False
+                computed.update(chunk)
+                remaining -= len(chunk)
+            after = path.stat()
+            return (computed.hexdigest() == digest and os.path.samestat(before, after)
+                    and after.st_size == size and before.st_mtime_ns == after.st_mtime_ns
+                    and not path.is_symlink())
+    except (OSError, TypeError, KeyError, ValueError):
         return False

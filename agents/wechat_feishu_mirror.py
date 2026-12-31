@@ -548,12 +548,12 @@ def reader_media_result(row: dict[str, Any], *, preview_only: bool = False, forc
         return [], False
     # Rion uses a boolean flag. Its positional chat argument silently accepts
     # a trailing "true", which makes the lookup return an empty resource list.
-    cmd = [str(WECHAT_READER), "media", "--talker", talker, "--local-id", local_id, "--include-local-paths"]
+    cmd = [str(row.get("_reader") or WECHAT_READER), "media", "--talker", talker, "--local-id", local_id, "--include-local-paths"]
     server_id = str(row.get("server_id") or "")
     if server_id:
         cmd.extend(["--server-id", server_id])
     def lookup_timeout(command):
-        remaining = row.get('_image_lookup_deadline', float('inf')) - time.monotonic()
+        remaining = row.get('_file_lookup_deadline', row.get('_image_lookup_deadline', float('inf'))) - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(command, 0)
         return min(45, remaining)
@@ -994,6 +994,13 @@ def send_part(config, store, message, part, arguments):
     record = store.prepare_delivery(message['id'], part, arguments, delivery_key(config, message['wechat_message_key'], part))
     if record['state'] == 'sent':
         return {'data': {'message_id': record['feishu_message_id']}}
+    if config.get('_attachment'):
+        from agents.media_retry import validate_upload
+        if record['state'] != 'pending' or record['attempted_at'] is not None:
+            raise DeliveryUncertain('媒体补发回执待核对')
+        if json.loads(record['payload_json']) != arguments:
+            raise DeliveryUncertain('媒体补发目标或快照已变化')
+        validate_upload(sys.modules[__name__], arguments[3:], *config['_attachment'])
     if record['state'] in {'sending','uncertain'} and time.time() - (record['attempted_at'] or 0) > 3500:
         store.set_delivery(message['id'], part, 'uncertain', error='发送回执缺失且已超过飞书去重窗口；请核对飞书消息后确认回执')
         raise DeliveryUncertain('发送回执不确定，已停止后续发送，等待核对')
@@ -1071,8 +1078,9 @@ def send_row(config: dict[str, Any], row: dict[str, Any], state: dict[str, Any],
     key = message_key(row); bid = int(config.get('binding_id',1))
     kind = str(row.get('kind_name') or 'text')
     from integrations.file_messages import file_share
+    from agents import media_retry
     previous = store.message(key, bid)
-    if kind in {'app','file','type_49'} and file_share(row) and (not previous or not store.setting(f'render:{previous["id"]}')):
+    if kind in {'app','appmsg','file','type_49'} and file_share(row) and (not previous or not store.setting(f'render:{previous["id"]}')):
         row = {**row, 'kind_name': 'file'}
         kind = 'file'
     store.upsert_message(key,row,kind,binding_id=bid,source_account=str(config.get('source_account','default')))
@@ -1112,6 +1120,10 @@ def send_row(config: dict[str, Any], row: dict[str, Any], state: dict[str, Any],
                 result = {'data':{'message_id':sent_media['feishu_message_id']}}
             elif fallback and fallback['state']=='sent' and not config.get('_retry_media'):
                 result = {'data':{'message_id':fallback['feishu_message_id']}}; placeholder=True
+                info = file_share(row, with_type=True) if kind == 'file' else None
+                if info and not sent_media and '文件尚未就绪' in fallback['payload_json']:
+                    media_retry.register(store, config, message['id'], kind, 'file-attachment',
+                                         fallback['feishu_message_id'], '文件尚未就绪', pending=info['app_type']==74)
             else:
                 label = {'sticker':'表情','emoji':'表情','image':'图片','video':'视频','file':'文件','voice':'语音','audio':'语音'}.get(kind,'媒体')
                 enriched = {**row,'binding_id':bid,'media_dir':config.get('media_dir', str(MEDIA_DIR)),
@@ -1124,7 +1136,9 @@ def send_row(config: dict[str, Any], row: dict[str, Any], state: dict[str, Any],
                         media_input,thumbnail_only = stage_initial(sys.modules[__name__],store,message,enriched,config=config)
                     elif kind == 'file' and file_share(enriched):
                         from agents.file_messages import stage_initial
-                        media_input,thumbnail_only = stage_initial(sys.modules[__name__],store,message,enriched)
+                        media_input,thumbnail_only = stage_initial(sys.modules[__name__],store,message,
+                            {**enriched, '_reader': config.get('wechat_reader'), 'resource_roots': config.get('resource_roots')},
+                            config=config)
                     else:
                         media_input,thumbnail_only = stage_media(enriched,kind)
                     if not media_input:
@@ -1145,6 +1159,9 @@ def send_row(config: dict[str, Any], row: dict[str, Any], state: dict[str, Any],
                     elif kind in {'audio','voice'}:
                         media_args,converted_voice=voice_upload_args(media_input)
                     try:
+                        if kind == 'file' and (info := file_share(enriched)) and info['md5']:
+                            if Path(media_input).is_relative_to(Path(enriched['media_dir']).resolve()):
+                                media_retry.validate_upload(sys.modules[__name__], media_args, Path(enriched['media_dir']).resolve(), info)
                         result=send('media',target+media_args)
                     finally:
                         cleanup_staged(converted_voice)
@@ -1154,17 +1171,18 @@ def send_row(config: dict[str, Any], row: dict[str, Any], state: dict[str, Any],
                 except CliError as exc:
                     if exc.uncertain: raise
                     file_info = file_share(enriched, with_type=True) if kind == 'file' else None
-                    pending_file = bool(file_info and file_info['app_type'] == 74 and str(exc).startswith('resource_missing:'))
+                    pending_file = bool(file_info and str(exc).startswith('resource_missing'))
                     body = f'{name}：[文件尚未就绪，等待补发] {file_info["name"]}' if pending_file else f'{name}：[{label}资源不可用，待人工排查]'
                     result=send('fallback',target+['--text',body])
-                    queued_file = bool(file_info and file_info['app_type'] == 74 and (pending_file or config.get('_retry_media')))
-                    # Persist queued state with the failed attempt. A crash
-                    # before the outer retry loop resumes must not lose it.
-                    store.add_media_job(message['id'],kind,None,media_input,'pending' if queued_file else 'placeholder',safe_error(exc))
+                    if pending_file and not config.get('_retry_media'):
+                        media_retry.register(store, config, message['id'], kind, 'file-attachment',
+                                             result['data']['message_id'], safe_error(exc), pending=file_info['app_type']==74)
+                    elif not pending_file:
+                        store.add_media_job(message['id'],kind,None,media_input,'placeholder',safe_error(exc))
                     placeholder=True
             if kind == 'image' and not placeholder:
                 from agents.image_original import register_preview
-                register_preview(store,message['id'],automatic=config.get('image_original_auto_retry',True) is True)
+                register_preview(store,message['id'],automatic=config.get('media_auto_retry_enabled',True) is True and config.get('image_original_auto_retry',True) is True)
         else:
             plan_key=f'render:{message["id"]}'
             plan=store.setting(plan_key)
@@ -1194,8 +1212,9 @@ def send_row(config: dict[str, Any], row: dict[str, Any], state: dict[str, Any],
                     parts = attributed_text(name, body)
                 plan={'target':target,'parts':parts,'placeholder':is_forward_row(row) and body=='[转发聊天记录内容暂不可用]'}
                 if records:
-                    from agents.forward_media import video_plan, image_plan
+                    from agents.forward_media import video_plan, image_plan, file_plan
                     plan['videos'] = video_plan(row, records, record_parts)
+                    plan['files'] = file_plan(row, records, record_parts)
                     plan['images'] = image_plan(row, records, record_parts)
                 from integrations.article_shares import article_share
                 if not is_forward_row(row) and not is_group_event(row) and not quote:
@@ -1203,7 +1222,7 @@ def send_row(config: dict[str, Any], row: dict[str, Any], state: dict[str, Any],
                 store.save_setting(plan_key,plan)
             for index,part in enumerate(plan['parts']):
                 result=send(f'text-{index}',plan['target']+['--text',part])
-                if plan.get('videos') or plan.get('images'):
+                if plan.get('videos') or plan.get('images') or plan.get('files'):
                     from agents.forward_media import deliver_media
                     deliver_media(sys.modules[__name__],config,store,message,row,plan,index)
             cover_missing=retain_legacy_article_cover_failure(store,message)
@@ -1322,9 +1341,9 @@ def recover_once(config,store,reader=source_page):
                 elif kind in ('image', 'voice') and row.get('create_time') is not None:
                     requests.append(rpc.descriptor(row, kind))
                 elif kind == 'forward_chat':
-                    requests.extend(rpc.descriptor(row, 'forward', item_path=path)
+                    requests.extend(rpc.descriptor(row, 'forward', item_path=path, indexed_only=True)
                                     for path, part in walk_records(row.get('forward_items') or [])
-                                    if part.get('kind') in ('image', 'video'))
+                                    if part.get('kind') in ('image', 'video', 'file'))
         with rpc.prefetch(cli, requests):
             for row in batch:
                 check_control(config,store)
@@ -1339,12 +1358,27 @@ def recover_once(config,store,reader=source_page):
 
 
 def retry_media_jobs(config,store):
-    with store.connect() as db:
-        jobs=[dict(r) for r in db.execute("SELECT m.*,x.payload_json FROM media_jobs m JOIN messages x ON x.id=m.message_id WHERE x.binding_id=? AND m.state IN ('pending','processing') ORDER BY m.id",(config['binding_id'],))]
-    for job in jobs:
+    # A process lock releases on crashes, unlike a permanent 'processing'
+    # flag. It also serializes manager-triggered and timed work per binding.
+    with worker_lock(store, int(config['binding_id'])).with_suffix('.media.lock').open('a') as lock:
+        try:
+            _lock_exclusive(lock, blocking=False)
+        except OSError:
+            return
+        _retry_media_jobs(config, store)
+
+
+def _retry_media_jobs(config, store):
+    from agents import media_retry
+    from agents.image_original import AUTO_DELAYS, next_attempt_at
+    for job in media_retry.due_jobs(store, config['binding_id'], time.time()):
+        if (job['media_type'] != 'image_original' and time.time() >= next_attempt_at(store, job)
+                and media_retry.handles(store, job, config)):
+            media_retry.attempt(sys.modules[__name__], config, store, job)
+            continue
         auto_original = store.setting(f"image-original-auto:{job['id']}",{}) if job['media_type']=='image_original' else {}
         if auto_original.get('active'):
-            if config.get('image_original_auto_retry',True) is not True:
+            if config.get('media_auto_retry_enabled',True) is not True or config.get('image_original_auto_retry',True) is not True:
                 with store.connect() as db:
                     db.execute("UPDATE media_jobs SET state='manual',error='自动补原图已关闭，可人工补发',updated_at=? WHERE id=?",(time.time(),job['id']))
                 from agents.image_original import finish_auto_attempt
@@ -1353,7 +1387,6 @@ def retry_media_jobs(config,store):
             from agents.image_original import retry_status
             if time.time() < retry_status(store,job)['next_attempt_at']:
                 continue
-        from agents.image_original import AUTO_DELAYS, next_attempt_at
         manual = store.setting(f"media_retry_base:{job['id']}")
         baseline = int(manual or 0)
         limit = 3 if manual is not None else len(AUTO_DELAYS) + int(not auto_original.get('active'))
@@ -1372,11 +1405,10 @@ def retry_media_jobs(config,store):
             if job['media_type'] == 'image_original':
                 from agents.image_original import recover
                 recover(sys.modules[__name__],config,store,job)
-            elif job['source_ref'] == 'file-attachment':
-                from agents.file_messages import recover
-                recover(sys.modules[__name__],config,store,job)
             else:
-                send_row({**config,'_retry_media':True,'_retry_media_job_id':job['id']},json.loads(job['payload_json']),{},store)
+                with store.connect() as db:
+                    payload = db.execute('SELECT payload_json FROM messages WHERE id=?', (job['message_id'],)).fetchone()[0]
+                send_row({**config,'_retry_media':True,'_retry_media_job_id':job['id']},json.loads(payload),{},store)
             with store.connect() as db:
                 current=db.execute('SELECT state,attempts FROM media_jobs WHERE id=?',(job['id'],)).fetchone()
                 if current['state'] in ('placeholder', 'pending', 'processing'):
@@ -1401,8 +1433,13 @@ def expire_failed_media(config,store):
     with store.connect() as db:
         jobs=db.execute("SELECT id,staging_path FROM media_jobs WHERE state IN ('failed','placeholder','manual') AND updated_at<? AND staging_path IS NOT NULL",(time.time()-7*86400,)).fetchall()
         for job in jobs:
-            path=Path(job['staging_path']).resolve()
-            if path.is_relative_to(root):path.unlink(missing_ok=True)
+            from integrations.file_messages import safe_local
+            path = Path(job['staging_path'])
+            if db.execute("SELECT 1 FROM media_jobs WHERE staging_path=? AND id!=? AND state!='uploaded'",
+                          (str(path), job['id'])).fetchone():
+                continue
+            if safe_local(path, [root]):
+                path.unlink(missing_ok=True)
             db.execute('UPDATE media_jobs SET staging_path=NULL WHERE id=?',(job['id'],))
 
 
@@ -1498,7 +1535,7 @@ def stream(config, state=None):
     elif str(config.get('reader_wakeup', '')).lower() in {'true', '1', 'yes'}:
         threading.Thread(target=reader_wakeup_loop,args=(config,wakeup,stopped),daemon=True).start()
     try:
-        media_due=0
+        media_due = time.monotonic() + next_retry_delay(store, bid)
         was_paused=False
         while True:
             binding=store.get_worker_state(bid)
@@ -1507,7 +1544,10 @@ def stream(config, state=None):
             if control=='stopped' or binding['archived'] or not binding['enabled']: return
             if control=='paused':
                 if not was_paused:store.update_recovery(bid,phase='paused')
-                was_paused=True;stopped.wait(0.5);continue
+                was_paused = True
+                wakeup.clear()
+                wakeup.wait_change(float('inf'))
+                continue
             if was_paused:
                 guard.last = None
                 schedule.request(time.monotonic());media_due=0;was_paused=False
@@ -1532,7 +1572,7 @@ def stream(config, state=None):
                         guard.commit(sample)
                     schedule.finish(time.monotonic(),delivered)
                     if delivered:
-                        media_due = 0
+                        media_due = time.monotonic() + next_retry_delay(store, bid)
                 except ControlChanged:
                     schedule.request(time.monotonic());stopped.wait(0.5);continue
                 except Exception as exc:

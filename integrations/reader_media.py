@@ -27,14 +27,14 @@ MISSING = {'image_source_missing', 'file_source_missing', 'forward_source_missin
            'forward_item_missing', 'voice_resource_missing'}
 
 
-def request(kind, talker, local_id, create_time, server_id=0, item_path=None, pending_file_metadata=None):
-    if (kind not in READERS or not isinstance(talker, str) or not talker.strip()
+def request(kind, talker, local_id, create_time, server_id=0, item_path=None, pending_file_metadata=None, indexed_only=False):
+    if (type(indexed_only) is not bool or kind not in READERS or not isinstance(talker, str) or not talker.strip()
             or any(type(n) is not int or not 0 <= n < 2**63 for n in (local_id, create_time, server_id))
             or not local_id or (kind == 'forward' and not re.fullmatch(r'\d+(?:\.\d+)*', item_path or ''))
             or (pending_file_metadata is not None and not isinstance(pending_file_metadata, str))):
         raise ValueError
     return SimpleNamespace(kind=kind, talker=talker, local_id=local_id, create_time=create_time,
-                           server_id=server_id, item_path=item_path, pending_file_metadata=pending_file_metadata)
+                           server_id=server_id, item_path=item_path, indexed_only=indexed_only, pending_file_metadata=pending_file_metadata)
 
 
 class Batch:

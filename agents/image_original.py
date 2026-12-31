@@ -218,6 +218,10 @@ def retry_status(store, job):
 
 
 def next_attempt_at(store, job):
+    if 'next_attempt_at' in job.keys() and job['next_attempt_at'] is not None:
+        if job['state']=='pending' and job['updated_at']==0 and job['created_at']>0:
+            return 0
+        return job['next_attempt_at']
     if job['media_type'] == 'article_cover':
         return 0  # retire obsolete jobs without attempting delivery
     if job['media_type'] == 'image_original':
@@ -234,10 +238,12 @@ def next_attempt_at(store, job):
 
 def next_retry_delay(store, binding_id, normal_delay=float('inf')):
     """Wake for queued media retries even in a quiet chat."""
+    from agents.media_retry import scheduled_delay
+    delay = min(normal_delay, scheduled_delay(store, binding_id, time.time()))
     with store.connect() as db:
         jobs = [dict(r) for r in db.execute("""SELECT j.* FROM media_jobs j JOIN messages m ON m.id=j.message_id
-                  WHERE m.binding_id=? AND j.state IN ('pending','processing')""", (binding_id,))]
-    delay = normal_delay
+                  WHERE m.binding_id=? AND j.next_attempt_at IS NULL
+                  AND j.state IN ('pending','processing')""", (binding_id,))]
     for job in jobs:
         due = next_attempt_at(store, job)
         delay = min(delay, max(0, due - time.time()))

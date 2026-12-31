@@ -10,7 +10,7 @@ from contextlib import contextmanager, ExitStack
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 STATUSES = {"running", "paused", "stopped"}
 
 
@@ -70,7 +70,17 @@ class MirrorStore:
                 self.backup()
             if self._needs_migration(db):
                 self._migrate_v1(db)
+            # v6 extends the state CHECK and preserves job ids referenced by settings.
+            job_columns = {r[1] for r in db.execute("PRAGMA table_info(media_jobs)")}
+            upgrade_jobs = job_columns and 'next_attempt_at' not in job_columns
+            if upgrade_jobs:
+                db.execute("ALTER TABLE media_jobs RENAME TO media_jobs_v5")
+                db.execute("DROP INDEX IF EXISTS media_jobs_state_idx")
             self._create_schema(db)
+            if upgrade_jobs:
+                columns = 'id,message_id,media_type,source_ref,staging_path,state,error,attempts,created_at,updated_at'
+                db.execute(f"INSERT INTO media_jobs({columns}) SELECT {columns} FROM media_jobs_v5")
+                db.execute("DROP TABLE media_jobs_v5")
             self._upgrade_v3(db)
             self._quarantine_forward_identities(db)
             if config and config.get("wechat_talker") and config.get("feishu_chat_id"):
@@ -270,9 +280,12 @@ class MirrorStore:
             CREATE TABLE IF NOT EXISTS media_jobs(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL REFERENCES messages(id),
                 media_type TEXT NOT NULL, source_ref TEXT, staging_path TEXT,
-                state TEXT NOT NULL CHECK(state IN ('pending','processing','uploaded','placeholder','manual','failed')),
+                state TEXT NOT NULL CHECK(state IN ('pending','processing','uploaded','placeholder','manual','failed','auto','delivery_unknown')),
+                next_attempt_at REAL, retry_delays TEXT, parent_id TEXT,
                 error TEXT, attempts INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, updated_at REAL NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS media_jobs_due_idx ON media_jobs(next_attempt_at)
+                WHERE next_attempt_at IS NOT NULL;
             CREATE INDEX IF NOT EXISTS media_jobs_state_idx ON media_jobs(state,updated_at);
             CREATE TABLE IF NOT EXISTS management_actions(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, actor TEXT NOT NULL,
@@ -620,7 +633,7 @@ class MirrorStore:
                 query += " WHERE x.binding_id=?"
                 args = (binding_id,)
             query += " AND" if " WHERE " in query else " WHERE "
-            query += " (m.state IN ('failed','manual','placeholder') OR (m.media_type IN ('image_original','file') AND m.state IN ('pending','processing'))) ORDER BY m.updated_at DESC"
+            query += " (m.state IN ('failed','manual','placeholder','auto','delivery_unknown') OR ((m.media_type IN ('image_original','file') OR m.parent_id IS NOT NULL) AND m.state IN ('pending','processing'))) ORDER BY m.updated_at DESC"
             return [dict(row) for row in db.execute(query, args).fetchall()]
 
     def create_binding(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -912,7 +925,7 @@ class MirrorStore:
         lease = self.get_lease(binding_id)
         with self.connect() as db:
             counts = {row[0]: row[1] for row in db.execute("SELECT state,COUNT(*) FROM messages WHERE binding_id=? GROUP BY state", (binding_id,))}
-            media_failed = db.execute("SELECT COUNT(*) FROM media_jobs m JOIN messages x ON x.id=m.message_id WHERE x.binding_id=? AND m.state IN ('failed','manual','placeholder')", (binding_id,)).fetchone()[0]
+            media_failed = db.execute("SELECT COUNT(*) FROM media_jobs m JOIN messages x ON x.id=m.message_id WHERE x.binding_id=? AND m.state IN ('failed','manual','placeholder','auto','delivery_unknown')", (binding_id,)).fetchone()[0]
             pending = db.execute("SELECT COUNT(*) FROM confirmations WHERE status='pending'").fetchone()[0]
             last = db.execute("SELECT local_id,sender_name,kind,state,updated_at FROM messages WHERE binding_id=? ORDER BY updated_at DESC LIMIT 1", (binding_id,)).fetchone()
             unknown = db.execute('''SELECT 1 FROM deliveries d JOIN messages m ON m.id=d.message_id

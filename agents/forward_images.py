@@ -7,7 +7,8 @@ import subprocess
 import tempfile
 from io import BytesIO
 from pathlib import Path
-from integrations import readerd_client as rpc, media_stage
+from integrations import media_stage
+from integrations.file_messages import safe_local
 from PIL import Image
 from agents.media_images import decode_dat, verified_image, ImageResourceError
 
@@ -30,6 +31,8 @@ def stage_image(mirror, config, row, item, *, refresh=False, frozen=None):
     if not any(re.fullmatch(r'[a-f0-9]{32}',x.get('md5','')) and 0 < int(x.get('size') or 0) <= 100*1024*1024 for x in descriptors):
         raise mirror.CliError('resource_missing: 转发图片缺少可靠资源描述')
     directory=Path(config.get('media_dir') or mirror.MEDIA_DIR).expanduser()
+    if directory.is_symlink():
+        raise mirror.CliError('resource_invalid: 暂存路径异常')
     namespace=hashlib.sha256(str(row['talker']).encode()).hexdigest()[:16]
     base=directory/f"{config['binding_id']}-{namespace}-{int(row['local_id'])}-forward-image-{item['path']}"
     manifest=Path(str(base)+'.json')
@@ -52,24 +55,14 @@ def stage_image(mirror, config, row, item, *, refresh=False, frozen=None):
                                 return cached
     except (OSError,ValueError,KeyError):
         pass
-    command=[str(config.get('wechat_reader') or mirror.WECHAT_READER),'forward-resource',
-             '--talker',row['talker'],'--local-id',str(row['local_id']),
-             '--server-id',str(row.get('server_id') or 0),'--create-time',str(row['create_time']),
-             '--item-path',item['path']]
+    from agents.forward_media import resources as lookup
     try:
-        value = rpc.lookup(command[0], row, 'forward', item_path=item['path'])
-        if value is None:
-            response=mirror.subprocess.run(command,cwd=mirror.ROOT,capture_output=True,text=True,encoding='utf-8',timeout=60)
-            if response.returncode:
-                if cached:return cached
-                raise mirror.CliError('resource_missing: 转发图片读取失败，请检查读取器扩展及本机下载状态')
-            value=json.loads(response.stdout).get('data',{})
-        expected={'contract':'forward_resource_v1','talker':row['talker'],'local_id':int(row['local_id']),
-                  'server_id':int(row.get('server_id') or 0),'create_time':int(row['create_time']),
-                  'item_path':item['path'],'media':media}
-        if any(value.get(key)!=item for key,item in expected.items()):
-            raise mirror.CliError('resource_invalid: 转发图片资源身份不匹配')
-        resources=sorted(value.get('resources',[]),key=lambda r:bool(r.get('thumbnail_only')))
+        try:
+            resources = sorted(lookup(mirror, config, row, item), key=lambda r:bool(r.get('thumbnail_only')))
+        except mirror.CliError:
+            if cached:
+                return cached
+            raise
         last_error=None
         for resource in resources:
             preview=resource.get('thumbnail_only') is True
@@ -80,7 +73,7 @@ def stage_image(mirror, config, row, item, *, refresh=False, frozen=None):
                 continue
             for source_value in resource.get('local_paths',[]):
                 source=Path(source_value)
-                if source.is_symlink() or not source.is_file():
+                if not safe_local(source, config.get('resource_roots')) or source.resolve().is_relative_to(directory.resolve()):
                     continue
                 try:
                     data=decode_dat(source,allow_macos_derivation=config.get('macos_image_key_derivation') is True,

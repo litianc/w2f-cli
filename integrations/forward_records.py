@@ -102,7 +102,7 @@ def parse_record(raw, depth=0):
             if kind != 'link' and body.lstrip().startswith('<'):
                 body = '[原消息内容不可用]' if not children else ''
             entry = {'sender':sender, 'sender_id':sender_id, 'body':body, 'kind':kind, 'children':children}
-            if kind in {'video', 'image'}:
+            if kind in {'video', 'image', 'file'}:
                 # CDN tickets/keys are not public URLs. Keep only the exact
                 # content identity needed for a local, verified file lookup.
                 digest = field(item, 'fullmd5').lower()
@@ -112,7 +112,9 @@ def parse_record(raw, depth=0):
                 entry['media'] = {'md5': digest if re.fullmatch(r'[a-f0-9]{32}', digest) else '',
                                   'size': number('datasize')}
                 extension = field(item, 'datafmt').lower().lstrip('.')
-                if kind == 'video':
+                if kind == 'file':
+                    entry['media']['name'] = field(item, 'datatitle', 'title') or 'attachment.bin'
+                elif kind == 'video':
                     entry['media'].update(duration=number('duration'), extension='.mp4' if extension == 'mp4' else '')
                 else:
                     entry['media']['extension'] = '.' + extension if extension in {'jpg','jpeg','png','gif','webp','bmp','wxgf'} else ''
