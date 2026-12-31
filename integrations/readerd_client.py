@@ -319,6 +319,8 @@ def _wx_cli_shim(reader):
 
 def native(reader, *, timeout=12, fallback=False):
     """A custom CLI must explicitly select its matching account's socket."""
+    if os.environ.get('W2F_READERD_DISABLE') == '1':
+        return None
     runtime = os.environ.get('W2F_READERD_RUNTIME')
     if sys.platform != 'darwin':
         return None

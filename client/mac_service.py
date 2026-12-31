@@ -554,7 +554,9 @@ def build_launch_agent_plist(
             'PYTHONUNBUFFERED': '1',
             'PYTHONUTF8': '1',
             'PATH': _build_env_path(python_exe),
-            **{k: os.environ[k] for k in ('W2F_READERD_RUNTIME', 'RION_WECHAT_READER_CONFIG') if k in os.environ},
+            **{k: os.environ[k] for k in (
+                'W2F_READERD_RUNTIME', 'W2F_READERD_DISABLE', 'RION_WECHAT_READER_CONFIG'
+            ) if k in os.environ},
         },
     }
 

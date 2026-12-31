@@ -19,7 +19,8 @@ def check_io():
         with tempfile.TemporaryDirectory(prefix='w2-') as tmp:
             root = Path(tmp)
             report = snapshot_io.doctor(root)
-            report['ok'] = report['ok'] and loopback(root, report)
+            report['ok'] = (report['ok'] and report.get('residue') == 0
+                            and loopback(root, report) and not any(root.rglob('snap-*')))
     except Exception:
         report.update(ok=False, reason='synthetic_probe_failed')
     return report
