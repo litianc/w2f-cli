@@ -28,7 +28,7 @@ SYMLINK_OK = _symlink_privilege()
 from tests.test_recovery import History, Sink
 from contextlib import closing
 
-VIDEO = b'\x00\x00\x00\x18ftypmp42fixture-video'
+from tests.video_fixture import JPEG, MP4 as VIDEO
 DIGEST = hashlib.md5(VIDEO).hexdigest()
 
 def video_item():
@@ -109,6 +109,19 @@ class ForwardVideoTest(unittest.TestCase):
         self.video.write_bytes(b'x'*len(VIDEO));self.send()
         self.assertFalse(any('--video' in args or '--file' in args for _,args in self.sink.sent))
         self.assertEqual(self.jobs()[0]['state'],'placeholder')
+
+    def test_matching_digest_does_not_make_a_staged_jpeg_a_video(self):
+        from agents.forward_media import stage_video, video_plan
+        records = mirror.forward_record_texts(row(), self.config, self.store)
+        video = video_plan(row(), records, [0])[0]
+        path = Path(stage_video(mirror, self.config, row(), video))
+        path.write_bytes(JPEG)
+        video['media'].update(size=len(JPEG), md5=hashlib.md5(JPEG).hexdigest())
+        with self.assertRaisesRegex(mirror.CliError, '^resource_invalid:'):
+            stage_video(mirror, self.config, row(), video)
+        self.assertFalse(path.exists())
+        self.assertEqual(self.video.read_bytes(), VIDEO)
+
     def test_retry_one_child_preserves_other_failed_job(self):
         self.video.unlink();self.send(row(video_item()*2))
         second=self.jobs()[1]
