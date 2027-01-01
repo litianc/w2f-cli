@@ -15,6 +15,15 @@ from tests.video_fixture import JPEG, MP4
 
 
 class ContainerHeaders(unittest.TestCase):
+    def test_large_padding_before_movie_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'padded.mp4'
+            padding = (5000).to_bytes(4, 'big') + b'free' + bytes(4992)
+            path.write_bytes(MP4[:28] + padding + MP4[36:])
+            self.assertTrue(is_video(path))
+            path.write_bytes(MP4[:28] + padding + MP4[36:45])
+            self.assertFalse(is_video(path))
+
     def test_suffix_and_container_must_match(self):
         webm = b'\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x18\x53\x80\x67\x81\x00'
         mkv = webm.replace(b'\x87\x42\x82\x84webm', b'\x8b\x42\x82\x88matroska')
@@ -159,6 +168,23 @@ class VideoDelivery(unittest.TestCase):
         self.row['text'] = '<video url="https://example.test/movie"/>'
         with patch.object(mirror.urllib.request, 'urlopen', return_value=response):
             self.assert_placeholder()
+
+    def test_invalid_local_candidate_still_allows_valid_download(self):
+        path = self.root / 'partial.mp4'
+        path.write_bytes(b'')
+        self.paths = [path]
+        self.row['text'] = '<video url="https://example.test/movie"/>'
+        response = unittest.mock.MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = MP4
+        response.headers = {'Content-Type': 'video/mp4'}
+        with patch.object(mirror.urllib.request, 'urlopen', return_value=response) as download:
+            mirror.recover_once(self.config, self.store, History([self.row]))
+        download.assert_called_once()
+        self.assertEqual(sum('--video' in cmd for cmd in self.calls), 1)
+        self.assertEqual(self.store.message_state('room:11'), 'sent')
+        self.assertEqual(path.read_bytes(), b'')
+        self.assertEqual(list(self.stage.iterdir()), [self.other])
 
     def test_frozen_payload_is_checked_before_retry(self):
         self.store.upsert_message('room:11', self.row, 'video', binding_id=1)

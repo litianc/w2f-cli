@@ -10,25 +10,30 @@ _BRANDS = {b'isom', b'mp41', b'mp42', b'avc1', b'M4V ', b'M4VH', b'qt  ',
 _IMAGES = {b'heic', b'heix', b'hevc', b'hevx', b'mif1', b'msf1', b'avif', b'avis'}
 
 
-def _bmff(data, size):
+def _bmff(stream, size):
+    # Reserve up to eight 16-byte box headers within the 4 KiB read budget.
+    data = stream.read(4096 - 8 * 16)
     end = int.from_bytes(data[:4], 'big')
-    if (data[4:8] != b'ftyp' or not 16 <= end <= len(data) - 8 or end % 4
+    if (data[4:8] != b'ftyp' or not 16 <= end <= len(data) or end % 4
             or data[8:12] not in _BRANDS):
         return False
     if any(data[i:i+4] in _IMAGES for i in range(16, end, 4)):
         return False
-    # Skip small padding boxes, then check the first movie/data box's extent
-    # against the file size without reading its potentially huge payload.
-    while end + 8 <= len(data):
-        length = int.from_bytes(data[end:end+4], 'big')
-        tag = data[end+4:end+8]
+    # Seek over padding, even when it extends far beyond the initial read.
+    for _ in range(8):
+        box = data[end:end+16]
+        if len(box) < 16:
+            stream.seek(end)
+            box = stream.read(16)
+        length = int.from_bytes(box[:4], 'big')
+        tag = box[4:8]
         header = 8
         if length == 1:
             header = 16
-            length = int.from_bytes(data[end+8:end+16], 'big')
+            length = int.from_bytes(box[8:16], 'big')
         elif length == 0:
             length = size - end
-        if end + header > len(data) or not header <= length <= size - end:
+        if len(box) < header or not header <= length <= size - end:
             return False
         if tag not in {b'free', b'wide', b'skip'}:
             return tag in {b'mdat', b'moov', b'moof'} and length > header
@@ -76,13 +81,13 @@ def is_video(path):
         if not stat.S_ISREG(path.lstat().st_mode):
             return False
         flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-        with os.fdopen(os.open(path, flags), 'rb') as stream:
+        with os.fdopen(os.open(path, flags), 'rb', buffering=0) as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return False
+            if suffix in _BMFF:
+                return _bmff(stream, info.st_size)
             data = stream.read(4096)
-        if suffix in _BMFF:
-            return _bmff(data, info.st_size)
         if suffix == '.avi':
             return (data[:4] == b'RIFF' and data[8:16] == b'AVI LIST' and data[20:24] == b'hdrl'
                     and 24 < int.from_bytes(data[4:8], 'little') + 8 <= info.st_size)

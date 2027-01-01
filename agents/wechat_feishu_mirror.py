@@ -809,8 +809,6 @@ def stage_media(row: dict[str, Any], kind: str) -> tuple[str | None, bool]:
             break
     if original_deadline is not None:
         return None, True
-    if kind == 'video' and last_error:
-        raise last_error
     url = media_url(row, kind=kind)
     if not url or not url.startswith(("http://", "https://")):
         if last_error:
