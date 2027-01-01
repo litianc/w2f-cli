@@ -212,11 +212,18 @@ def group_event_body(row: dict[str, Any], config: dict[str, Any], store: MirrorS
         template = content.findtext('template') if content is not None else None
         if not template:
             return '群成员变更（姓名暂不可用）'
-        values = {}
+        values = {'history': '聊天记录', 'revoke': ''}
         for link in content.findall('./link_list/link'):
             role = link.get('name', '')
-            if link.get('hidden') == '1' or link.get('type') == 'link_revoke':
+            if role == 'revoke' or link.get('hidden') == '1' or link.get('type') == 'link_revoke':
                 values[role] = ''
+                continue
+            # XML entities are already decoded. Escape only the replacement
+            # text here, preserving the trusted member mention markup below.
+            title = link.find('title')
+            label = ''.join(title.itertext()).strip() if title is not None else ''
+            if role == 'history' or link.get('type') == 'link_history':
+                values[role] = html.escape(label, quote=False) or '聊天记录'
                 continue
             members = link.findall('./memberlist/member')
             if members:
@@ -224,11 +231,13 @@ def group_event_body(row: dict[str, Any], config: dict[str, Any], store: MirrorS
                     (item.findtext('username') or '').strip(),
                     (item.findtext('nickname') or '').strip(),
                 ) for item in members)
+            elif label and link.get('type') != 'link_profile' and role not in {'username', 'names', 'kickoutname'}:
+                values[role] = html.escape(label, quote=False)
         # The local reader's "you" is the WeChat account owner, not the bot
         # or the Feishu reader. Do not guess an inviter ID from a display name.
         template = re.sub(r'^你(?=邀请|将)', '本机微信用户', template)
-        body = re.sub(r'\$([^$]+)\$', lambda match: values.get(
-            match.group(1), '' if match.group(1) == 'revoke' else '成员'), html.escape(template, quote=False))
+        body = re.sub(r'\$([^$]+)\$', lambda match: values.get(match.group(1), '成员'),
+                      html.escape(template, quote=False))
         return body.strip() or '群成员变更（姓名暂不可用）'
 
     # Compatibility with reader versions that flatten members into ID/name
@@ -246,8 +255,9 @@ def group_event_body(row: dict[str, Any], config: dict[str, Any], store: MirrorS
 
 
 def is_group_event(row: dict[str, Any]) -> bool:
-    if row.get('local_type') == 1:
-        return False
+    if 'local_type' in row:
+        if type(row['local_type']) is not int or row['local_type'] != 10000:
+            return False
     raw = str(row.get('text') or row.get('content') or '')
     return (('<sysmsg' in raw and 'sysmsgtemplate' in raw) or '$username$' in raw or '$names$' in raw or
             (str(row.get('sender_wxid') or '').endswith('@chatroom') and

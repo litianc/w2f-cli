@@ -145,6 +145,65 @@ class JoinHistory(unittest.TestCase):
     def texts(self):
         return [args[4] for args in self.calls if '--text' in args]
 
+    def assert_history_fallback(self, raw):
+        with patch.object(history_cache, 'load', side_effect=AssertionError('unexpected cache access')):
+            self.assertEqual(self.deliver(dict(self.row, text=raw)), 1)
+        self.assertEqual(self.jobs(), [])
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn('分享了聊天记录', self.texts()[0])
+        self.assertNotIn('分享了成员', self.texts()[0])
+
+    def test_disabled_history_link_falls_back_to_chat_record(self):
+        self.config['join_history_sync_enabled'] = False
+        raw = self.row['text'].replace('聊天记录', '$history$')
+        self.assertIsNotNone(history_cache.metadata(dict(self.row, text=raw)))
+        self.assert_history_fallback(raw)
+
+    def test_incomplete_history_link_falls_back_to_chat_record(self):
+        raw = self.row['text'].replace('聊天记录', '$history$').replace('<msgcount>1</msgcount>', '')
+        self.assertIsNone(history_cache.metadata(dict(self.row, text=raw)))
+        self.assert_history_fallback(raw)
+
+    def test_link_titles_are_escaped_once_and_members_and_revoke_keep_their_roles(self):
+        self.config['join_history_sync_enabled'] = False
+        raw = ('<sysmsg type="sysmsgtemplate"><content_template>'
+               '<template>$names$分享了$history$、$other$和$more$$revoke$</template><link_list>'
+               '<link name="history"><title> A &amp; B &lt;at&gt; </title></link>'
+               '<link name="other" type="link_history"><title><![CDATA[<b>摘要</b>]]></title></link>'
+               '<link name="more"><title>更多 &amp; 说明</title></link>'
+               '<link name="names"><title>忽略</title><memberlist><member><username>fixture</username>'
+               '<nickname>甲</nickname></member></memberlist></link>'
+               '<link name="revoke" type="link_revoke"><title>撤销</title></link>'
+               '</link_list></content_template></sysmsg>')
+        self.deliver(dict(self.row, text=raw))
+        self.assertEqual(self.texts(), ['群事件：甲分享了A &amp; B &lt;at&gt;、&lt;b&gt;摘要&lt;/b&gt;和更多 &amp; 说明'])
+
+    def test_unmatched_and_blank_history_placeholders(self):
+        raw = ('<sysmsg type="sysmsgtemplate"><content_template>'
+               '<template>$history$、$archive$、$names$$revoke$</template>'
+               '<link_list><link name="archive" type="link_history"><title> </title></link></link_list>'
+               '</content_template></sysmsg>')
+        self.assertEqual(mirror.group_event_body(dict(self.row, text=raw), self.config, self.store),
+                         '聊天记录、聊天记录、成员')
+
+    def test_quoted_system_template_is_not_a_group_event(self):
+        raw = ('<msg><appmsg><type>57</type><title>回复</title><refermsg><displayname>甲</displayname>'
+               f'<content><![CDATA[{self.row["text"]}]]></content></refermsg></appmsg></msg>')
+        quoted = dict(self.row, text=raw, local_type=49, sender='乙')
+        with patch.object(mirror, 'group_event_body', side_effect=AssertionError('unexpected group event')):
+            self.deliver(quoted)
+        self.assertFalse(mirror.is_group_event(quoted))
+        self.assertTrue(self.texts()[0].startswith('乙：回复'))
+        self.assertIn('> 甲：', self.texts()[0])
+        self.assertEqual(self.jobs(), [])
+
+    def test_only_integer_system_type_or_legacy_absence_allows_group_rendering(self):
+        self.assertTrue(mirror.is_group_event(self.row))
+        self.assertTrue(mirror.is_group_event({k: v for k, v in self.row.items() if k != 'local_type'}))
+        for typ in (1, 49, 0, None, '10000', 10000.0):
+            with self.subTest(local_type=typ):
+                self.assertFalse(mirror.is_group_event(dict(self.row, local_type=typ)))
+
     def test_real_adapter_fields_survive_worker_capture_and_replay(self):
         raw = self.row['text']
         wda = wda_reader.map_row(TALKER, dict(type=10000, content=raw, localId=11, createTime=STAMP), {})
