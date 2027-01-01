@@ -13,10 +13,12 @@ _lock = threading.Lock()
 
 
 def copy(source, destination, limit=None):
-    source, destination = Path(source), Path(destination)
+    destination = Path(destination)
     tmp = destination.with_name('.copy-' + uuid.uuid4().hex)
-    with os.fdopen(os.open(source, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-                           | getattr(os, 'O_BINARY', 0)), 'rb') as src:
+    # A scoped caller can pin every component with openat before staging.
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+    fd = os.dup(source) if isinstance(source, int) else os.open(source, flags)
+    with os.fdopen(fd, 'rb') as src:
         before = os.fstat(src.fileno())
         if limit is not None and before.st_size > limit:
             raise OverflowError

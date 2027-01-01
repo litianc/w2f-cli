@@ -124,6 +124,29 @@ def _macos_candidates(source: Path):
                     yield candidate
 
 
+class _InvalidPadding(ImageResourceError):
+    pass
+
+
+def decode_frame(data, key, xor):
+    """Decode one V1/V2 envelope. Callers must verify the plaintext identity."""
+    if data[:6] not in (V1, V2) or len(key) != 16 or not 0 <= xor <= 255:
+        raise ImageResourceError('invalid_frame')
+    if len(data) < 15:
+        raise ImageResourceError('invalid_image_header: 图片文件头不完整')
+    head, tail = struct.unpack('<II', data[6:14])
+    end = 15 + head + (16 - head % 16)
+    raw_end = len(data) - tail
+    if end > raw_end or end > len(data) or head == 0:
+        raise ImageResourceError('invalid_image_header: 图片分段长度无效')
+    decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+    first = decryptor.update(data[15:end]) + decryptor.finalize()
+    pad = 16 - head % 16
+    if first[head:] != bytes([pad]) * pad:
+        raise _InvalidPadding('invalid_padding')
+    return first[:head] + data[end:raw_end] + bytes(x ^ xor for x in data[raw_end:])
+
+
 def decode_dat(source: Path, *, keys=(), allow_macos_derivation=False,
                expected_md5=None, expected_size=None) -> bytes:
     def checked(data):
@@ -140,13 +163,6 @@ def decode_dat(source: Path, *, keys=(), allow_macos_derivation=False,
     if data.startswith(b'wxgf'):
         return decode_wxgf(checked(data))
     if data[:6] in (V1, V2):
-        if len(data) < 15:
-            raise ImageResourceError('invalid_image_header: 图片文件头不完整')
-        head, tail = struct.unpack('<II', data[6:14])
-        end = 15 + head + (16 - head % 16)
-        raw_end = len(data) - tail
-        if end > raw_end or end > len(data) or head == 0:
-            raise ImageResourceError('invalid_image_header: 图片分段长度无效')
         candidates = list(keys)
         if data[:6] == V1:
             candidates.append((b'cfcd208495d565ef', 0x88))
@@ -157,12 +173,10 @@ def decode_dat(source: Path, *, keys=(), allow_macos_derivation=False,
         for key, xor in candidates:
             if len(key) != 16 or not 0 <= xor <= 255:
                 continue
-            decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
-            first = decryptor.update(data[15:end]) + decryptor.finalize()
-            pad = 16 - head % 16
-            if first[head:] != bytes([pad]) * pad:
+            try:
+                decoded = decode_frame(data, key, xor)
+            except _InvalidPadding:
                 continue
-            decoded = first[:head] + data[end:raw_end] + bytes(x ^ xor for x in data[raw_end:])
             if decoded.startswith(b'wxgf'):
                 return decode_wxgf(checked(decoded))
             if verified_image(decoded):

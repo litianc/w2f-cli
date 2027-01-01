@@ -9,8 +9,9 @@ from integrations.file_messages import file_share, matches_file, safe_local
 
 
 DEFAULT_DELAYS = (30, 120, 600)
-TYPES = ('file', 'forward', 'forward_image', 'forward_video', 'forward_file')
-CONFIG_KEYS = {'file_wait_seconds', 'resource_roots'} | {
+TYPES = ('file', 'forward', 'forward_image', 'forward_video', 'forward_file', 'join_history')
+CONFIG_KEYS = {'file_wait_seconds', 'resource_roots', 'join_history_sync_enabled',
+               'join_history_max_items', 'join_history_types', 'join_history_accounts'} | {
     f'{prefix}_auto_retry_{key}' for prefix in ('media', *TYPES) for key in ('enabled', 'delays')
 }
 
@@ -19,6 +20,10 @@ def policy(config, ref, *, pending=False):
     """A disabled ancestor wins. The most specific delay list replaces the parent."""
     family = ref.partition(':')[0].replace('-', '_')
     prefixes = ['media', 'file'] if family == 'file_attachment' else ['media', 'forward', family]
+    if family == 'join_history':
+        prefixes = ['media', family]
+        if config.get('join_history_sync_enabled') is not True:
+            return ()
     delays = None
     for prefix in prefixes:
         if config.get(prefix + '_auto_retry_enabled', True) is not True:
@@ -36,16 +41,20 @@ def policy(config, ref, *, pending=False):
     return tuple(delays)
 
 
-def register(store, config, message_id, kind, ref, parent, error, *, pending=False):
+def register(store, config, message_id, kind, ref, parent, error, *, pending=False, ready_path=None):
     """Idempotent replay after the fallback receipt commits, before the cursor."""
     delays = policy(config, ref, pending=pending)
     now = time.time()
-    if not parent or not delays:
+    if ready_path and parent:
+        # Zero is the initial upload, independent of the automatic retry budget.
+        delays = (0, *delays)
+        state = 'auto'
+    elif not parent or not delays:
         state = 'manual'
     elif pending:
         state = 'pending'
     else:
-        state = 'auto' if ref == 'file-attachment' else 'placeholder'
+        state = 'auto' if ref == 'file-attachment' or ref.startswith('join-history:') else 'placeholder'
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         existing = db.execute('SELECT * FROM media_jobs WHERE message_id=? AND source_ref=?',
@@ -58,9 +67,9 @@ def register(store, config, message_id, kind, ref, parent, error, *, pending=Fal
         else:
             job_id = existing['id']
         db.execute("""UPDATE media_jobs SET state=?,parent_id=?,retry_delays=?,next_attempt_at=?,
-                      error=?,updated_at=? WHERE id=?""",
+                      error=?,updated_at=?,staging_path=COALESCE(?, staging_path) WHERE id=?""",
                    (state, parent, json.dumps(delays), now + delays[0] if delays and parent else None,
-                    error, now, job_id))
+                    error, now, ready_path, job_id))
 
 
 def status(job):
@@ -101,7 +110,7 @@ def cleanup(db, job, root):
         return
     path = Path(job['staging_path'])
     paths = [path]
-    if job['media_type'] == 'image':
+    if job['media_type'] == 'image' and not (job['source_ref'] or '').startswith('join-history:'):
         paths.append(path.with_suffix('.json'))
     if job['media_type'] == 'video':
         paths.append(path.with_suffix('.cover.jpg'))
@@ -161,14 +170,19 @@ def _forward(mirror, config, store, message, row, job):
     return args, item['media'], preview
 
 
-HANDLERS = {'file-attachment': _file, 'forward-image': _forward,
+def _history(mirror, config, store, message, row, job):
+    from agents.join_history import attachment
+    return attachment(mirror, config, store, message, row, job)
+
+
+HANDLERS = {'join-history': _history, 'file-attachment': _file, 'forward-image': _forward,
             'forward-video': _forward, 'forward-file': _forward}
 
 
 def validate_upload(mirror, args, root, metadata):
     path = Path(args[1])
     valid = safe_local(path, [root])
-    if valid and args[0] == '--image':
+    if valid and args[0] == '--image' and not metadata.get('history'):
         manifest = path.with_suffix('.json')
         valid = (safe_local(manifest, [root]) and path.stat().st_size <= 100 * 1024 * 1024
                  and hashlib.sha256(path.read_bytes()).hexdigest() == json.loads(manifest.read_text())['sha256'])
@@ -200,6 +214,8 @@ def recover(mirror, config, store, job):
     if job['parent_id']:
         parent_part = 'fallback' if ref == 'file-attachment' else part + '-fallback'
         parent = store.delivery(message['id'], parent_part)
+        if not parent and ref.startswith('join-history:'):
+            parent = store.delivery(message['id'], part + '-caption')
         if not parent or parent['state'] != 'sent' or parent['feishu_message_id'] != job['parent_id']:
             raise ValueError('缺少匹配的占位回执')
     else:
@@ -244,7 +260,8 @@ def attempt(mirror, config, store, job):
     index = job['attempts'] - baseline
     part = part_for(ref)
     receipt = store.delivery(job['message_id'], part)
-    disabled = automatic and not policy(config, ref)
+    initial = ref.startswith('join-history:') and index == 0 and delays and delays[0] == 0
+    disabled = automatic and not initial and not policy(config, ref)
     with store.connect() as db:
         claimed = db.execute("""UPDATE media_jobs SET state='processing' WHERE id=? AND state=?
                                 AND attempts=? AND updated_at=?""",
@@ -274,7 +291,8 @@ def attempt(mirror, config, store, job):
             state = 'manual' if index + 1 >= len(delays) or isinstance(exc, ValueError) else (
                 'auto' if automatic and job['state'] != 'pending' else 'pending')
             due = now + delays[index + 1] if state != 'manual' and automatic else None
-            error = mirror.safe_error(exc) if isinstance(exc, mirror.CliError) else '附件复检失败'
+            error = (mirror.safe_error(exc) if isinstance(exc, mirror.CliError)
+                     and not ref.startswith('join-history:') else '附件复检失败')
             if state == 'manual':
                 error = '已转人工补发。' + error
         with store.connect() as db:
@@ -288,6 +306,10 @@ def handles(store, job, config):
     ordinary = not ref and job['media_type'] == 'file'
     if not ordinary and (ref or '').partition(':')[0] not in HANDLERS:
         return False
+    if (ref or '').startswith('join-history:') and not job['parent_id']:
+        with store.connect() as db:
+            db.execute("UPDATE media_jobs SET state='manual',next_attempt_at=NULL WHERE id=?", (job['id'],))
+        return True
     if job['parent_id'] or ref == 'file-attachment':
         return True
     part = part_for(ref)

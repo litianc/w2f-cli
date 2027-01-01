@@ -17,5 +17,10 @@
   "file_auto_retry_enabled": true,
   "file_auto_retry_delays": [30, 120, 600],
   "forward_auto_retry_enabled": true,
+  "join_history_sync_enabled": false,
+  "join_history_max_items": 100,
+  "join_history_types": ["text", "image", "file", "video"],
+  "join_history_auto_retry_enabled": true,
+  "join_history_auto_retry_delays": [30, 120, 600],
   "sender_map": {}
 }
