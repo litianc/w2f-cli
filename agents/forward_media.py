@@ -75,6 +75,7 @@ def stage_video(mirror, config, row, video):
     if directory.is_symlink() or path.is_symlink():
         raise mirror.CliError('resource_invalid: 暂存路径异常')
     if matches_file(path, media):
+        mirror.require_video(path, staged=True)
         return str(path)
     try:
         for resource in resources(mirror, config, row, video):
@@ -86,6 +87,7 @@ def stage_video(mirror, config, row, video):
                 directory.mkdir(parents=True, exist_ok=True, mode=0o700)
                 media_stage.copy(source, path, media['size'])
                 if matches_file(path, media):
+                    mirror.require_video(path, staged=True)
                     return str(path)
                 path.unlink(missing_ok=True)
     except (OSError, ValueError, OverflowError):
@@ -112,11 +114,13 @@ def stage_child(mirror, config, row, item, kind):
 
 def upload_args(mirror, kind, path):
     if kind == 'video':
+        mirror.require_video(path)
         cover = Path(path).with_suffix('.cover.jpg')
         if cover.is_symlink():
             raise mirror.CliError('resource_invalid: 视频封面暂存路径异常')
         if not cover.is_file():
             cover = mirror.video_cover(Path(path))
+        mirror.require_video(path, staged=True)
         if cover:
             return ['--video', path, '--video-cover', str(cover)]
     return ['--image' if kind == 'image' else '--file', path]

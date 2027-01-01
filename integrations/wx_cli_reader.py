@@ -18,9 +18,11 @@ import time
 if __package__:
     from .article_shares import article_share
     from .forward_records import parse_record, stable_sender_id
+    from .video_media import is_video
 else:
     from article_shares import article_share
     from forward_records import parse_record, stable_sender_id
+    from video_media import is_video
 
 
 PAGE = 500
@@ -431,7 +433,7 @@ def media(cli, args):
         require("path" in ref or "local_paths" in ref or ref.get("warnings"), "invalid_response")
         for path in candidates:
             size = file_size(path)
-            if size:
+            if size and (family != "video" or is_video(path)):
                 stem = re.sub(r"-[a-f0-9]{16}$", "", Path(path).stem.lower())
                 is_thumb = family == "image" and (preview or thumb or "thumbnail" in stem
                                                   or stem.endswith(("_t", "_thumb", "-thumb")))

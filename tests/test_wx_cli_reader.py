@@ -10,6 +10,7 @@ import unittest
 import psutil
 
 from integrations import wx_cli_reader as reader
+from tests.video_fixture import JPEG, MP4
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -346,15 +347,41 @@ class ExternalReader(unittest.TestCase):
                     "w.TIMEOUT=0.2;sys.exit(w.main())"]
         self.invoke({"sleep": 10}, *args, error="timeout")
 
+    def test_video_filters_each_path_without_masking_errors(self):
+        args = ["media", "--talker", GROUP, "--local-id", 2, "--server-id", 7]
+        item = dict(id=dict(talker=GROUP, local_id=2, server_id_str="7"), kind="video")
+        fixture = {"media": [item]}
+        jpg, fake, clip = (self.root / name for name in ("cover.jpg", "fake.mp4", "clip.MP4"))
+        jpg.write_bytes(JPEG)
+        fake.write_bytes(JPEG)
+        clip.write_bytes(MP4)
+        for path in (jpg, fake):
+            with self.subTest(path=path.name):
+                item["videos"] = [dict(path=str(path))]
+                self.assertEqual(self.invoke(fixture, *args)["resources"], [])
+        item["videos"] = [dict(local_paths=[str(jpg), str(clip), str(fake)])]
+        item["resources"] = [dict(path=str(jpg)), dict(path=str(clip))]
+        self.assertEqual(self.invoke(fixture, *args)["resources"],
+                         [dict(local_paths=[str(clip)], thumbnail_only=False)])
+        clip.unlink()
+        item["warnings"] = ["video_not_downloaded"]
+        self.assertEqual(self.invoke(fixture, *args)["resources"], [])
+        item["resources"].append(dict(error="decode_failure"))
+        self.invoke(fixture, *args, error="upstream_error")
+        item["id"]["server_id_str"] = "8"
+        self.invoke(fixture, *args, error="source_collision")
+
     def test_file_video_and_decode_errors(self):
         args = ["media", "--talker", GROUP, "--local-id", 2]
         path = self.root / "local attachment"
         path.write_bytes(b"content")
         identity = dict(talker=GROUP, local_id=2)
-        for kind in ("file", "video"):
-            item = {"id": identity, "kind": kind, kind + "s": [{"path": str(path)}]}
+        clip = self.root / "local video.mp4"
+        clip.write_bytes(MP4)
+        for kind, resource in (("file", path), ("video", clip)):
+            item = {"id": identity, "kind": kind, kind + "s": [{"path": str(resource)}]}
             result = self.invoke({"media": [item]}, *args)
-            self.assertEqual(result["resources"], [dict(local_paths=[str(path)], thumbnail_only=False)])
+            self.assertEqual(result["resources"], [dict(local_paths=[str(resource)], thumbnail_only=False)])
         error = dict(id=identity, kind="image", resources=[{"warnings": ["image_decode_needs_image_key"]}])
         self.invoke({"media": [error]}, *args, error="upstream_error")
         preview = dict(id=identity, kind="image", warnings=["image_thumbnail_only"],

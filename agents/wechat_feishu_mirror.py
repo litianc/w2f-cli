@@ -30,6 +30,7 @@ from typing import Any
 
 from PIL import Image
 from integrations import readerd_client as rpc, media_stage
+from integrations.video_media import is_video
 from w2f_protocol.text import split_text, attributed_text
 
 if sys.platform == 'win32':
@@ -102,6 +103,15 @@ class ControlChanged(RuntimeError):
     pass
 
 
+def require_video(path, *, staged=False):
+    """Only the producer of a private staging path may remove invalid bytes."""
+    if not is_video(path):
+        if staged:
+            cleanup_staged(path)
+            cleanup_staged(Path(path).with_suffix('.cover.jpg'))
+        raise CliError('resource_invalid: 视频文件格式或内容无效', uncertain=False)
+
+
 def safe_error(exc):
     text = str(exc)
     text = re.sub(r'https?://[^\s"<>]+', '[链接已隐藏]', text)
@@ -119,6 +129,8 @@ def run_lark(config: dict[str, Any], args: list[str]) -> dict[str, Any]:
     for i, argument in enumerate(arguments[:-1]):
         if argument in {'--image','--file','--audio','--video','--video-cover'}:
             value = Path(arguments[i+1])
+            if argument == '--video' and (not i or arguments[i-1] != '--text'):
+                require_video(cwd / value)
             if value.is_absolute():
                 files.append((i+1, value.resolve()))
     if files:
@@ -761,6 +773,8 @@ def stage_media(row: dict[str, Any], kind: str) -> tuple[str | None, bool]:
                 return None, True
             attempted_paths.add(source_path)
             try:
+                if kind == 'video':
+                    require_video(source_path)
                 if source_path.stat().st_size == 0:
                     raise CliError('decode_failed: 本机媒体资源为空')
                 media_dir.mkdir(parents=True, exist_ok=True)
@@ -772,6 +786,8 @@ def stage_media(row: dict[str, Any], kind: str) -> tuple[str | None, bool]:
                     path = next((media_dir / f"{namespace}-{local_id}{ext}" for ext in (".png",".jpg",".gif",".webp") if (media_dir / f"{namespace}-{local_id}{ext}").is_file()), path)
                 else:
                     media_stage.copy(source_path, path)
+                if kind == 'video':
+                    require_video(path, staged=True)
                 if thumbnail_only:
                     row['_image_quality_reason'] = str(last_error).split(':', 1)[0] if last_error else 'original_unavailable'
                 return str(path), thumbnail_only
@@ -810,7 +826,11 @@ def stage_media(row: dict[str, Any], kind: str) -> tuple[str | None, bool]:
             ext = {"image": ".jpg", "video": ".mp4", "file": ".bin", "voice": ".ogg"}.get(kind, ".bin")
         media_dir.mkdir(parents=True, exist_ok=True)
         path = media_dir / f"{namespace}-{local_id}{ext}"
-        path.write_bytes(payload)
+        if kind == 'video':
+            media_stage.decoded(path, payload)
+            require_video(path, staged=True)
+        else:
+            path.write_bytes(payload)
         return str(path), thumbnail_only
     except Exception as exc:
         if isinstance(exc,CliError):raise
@@ -1008,6 +1028,15 @@ def send_part(config, store, message, part, arguments):
         store.set_delivery(message['id'], part, 'uncertain', error='发送回执缺失且已超过飞书去重窗口；请核对飞书消息后确认回执')
         raise DeliveryUncertain('发送回执不确定，已停止后续发送，等待核对')
     arguments = json.loads(record['payload_json'])
+    # A retry can reuse a different, older file than the newly staged one.
+    video = (part == 'media' and message.get('kind') == 'video') or part.startswith('forward-video-')
+    if arguments[3:4] == ['--video'] or (video and arguments[3:4] == ['--file']):
+        try:
+            require_video(arguments[4])
+        except CliError:
+            if record['state'] in {'sending', 'uncertain'}:
+                raise DeliveryUncertain('视频发送回执不确定，请先核对飞书消息') from None
+            raise
     store.set_delivery(message['id'], part, 'sending')
     try:
         result = run_lark(config, [*arguments, '--idempotency-key', record['idempotency_key']])
@@ -1015,6 +1044,9 @@ def send_part(config, store, message, part, arguments):
         # Retrying a definitive rejection is safe even beyond the remote UUID
         # window. Unknown outcomes must preserve the original attempt time.
         definite = isinstance(exc, CliError) and not exc.uncertain
+        if (definite and video and record['state'] in {'sending', 'uncertain'}
+                and str(exc).startswith('resource_invalid:')):
+            definite = False
         store.set_delivery(message['id'], part, 'pending' if definite else 'uncertain', error=safe_error(exc))
         if definite:
             with store.connect() as db:
@@ -1156,7 +1188,9 @@ def send_row(config: dict[str, Any], row: dict[str, Any], state: dict[str, Any],
                     media_args = [flag,media_input]
                     converted_voice=None
                     if kind=='video':
+                        require_video(media_input)
                         cover = video_cover(Path(media_input))
+                        require_video(media_input, staged=True)
                         if cover:
                             media_args=['--video',media_input,'--video-cover',str(cover)]
                     elif kind in {'audio','voice'}:
@@ -1173,6 +1207,8 @@ def send_row(config: dict[str, Any], row: dict[str, Any], state: dict[str, Any],
                     if kind=='video' and cover: cleanup_staged(str(cover))
                 except CliError as exc:
                     if exc.uncertain: raise
+                    if kind == 'video' and sent_media and sent_media['state'] in {'sending', 'uncertain'}:
+                        raise DeliveryUncertain('视频发送回执不确定，请先核对飞书消息') from None
                     file_info = file_share(enriched, with_type=True) if kind == 'file' else None
                     pending_file = bool(file_info and str(exc).startswith('resource_missing'))
                     body = f'{name}：[文件尚未就绪，等待补发] {file_info["name"]}' if pending_file else f'{name}：[{label}资源不可用，待人工排查]'

@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 from agents import wechat_feishu_mirror as m
 from agents.storage import MirrorStore
+from tests.video_fixture import MP4
 
 
 class History:
@@ -230,7 +231,7 @@ class OfflineAcceptance(unittest.TestCase):
         rows[8]['forward_items']=[{'sender_id':'wx','sender':'昵称','body':' 转发😀\n正文 '},{'sender_id':'wx','sender':'昵称','body':'[图片]'}]
         def stage(row,*args):
             suffix={'image':'.png','video':'.mp4','file':'.pdf','voice':'.ogg','sticker':'.gif'}[row['kind_name']]
-            path=self.root/(str(row['local_id'])+suffix);path.write_bytes(b'fixture');return str(path)
+            path=self.root/(str(row['local_id'])+suffix);path.write_bytes(MP4 if suffix == '.mp4' else b'fixture');return str(path)
         with patch.object(m,'stage_media',side_effect=lambda row,kind:(stage(row,kind),False)),patch.object(m,'stage_sticker',side_effect=stage),patch.object(m,'video_cover',return_value=self.root/'cover.jpg'):
             m.recover_once(self.config,self.store,History(rows,2))
             offline=[a for _,a in self.sink.sent]
