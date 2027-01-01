@@ -3,19 +3,21 @@ import hashlib
 import re
 from pathlib import Path
 try:
+    from .file_messages import matches_file, safe_local, MAX_FILE_BYTES
     from .reader_sync import connection
     from .forward_records import parse_record, walk_records
 except ImportError:
+    from file_messages import matches_file, safe_local, MAX_FILE_BYTES
     from reader_sync import connection
     from forward_records import parse_record, walk_records
 
 
-MAX_VIDEO_BYTES = 100 * 1024 * 1024
+MAX_VIDEO_BYTES = MAX_FILE_BYTES
 
 
-def image_candidates(reader, db, talker, media):
+def image_candidates(reader, db, talker, media, *, indexed_only=False):
     """Encrypted cache files are candidates, verified after decoding by worker."""
-    roots = [Path(root).resolve() for root in db.resource_roots]
+    roots = [Path(root) for root in db.resource_roots]
     group = hashlib.md5(talker.encode()).hexdigest()
     resources, seen = [], set()
     for descriptor, preview in ((media,False),(media.get('thumbnail') or {},True)):
@@ -24,7 +26,7 @@ def image_candidates(reader, db, talker, media):
             continue
         details = reader.hardlink_resources(db, {'md5':digest}, 'image', None, True)
         candidates = [Path(p) for detail in details for p in detail.get('local_paths', [])]
-        for root in roots:
+        for root in ([] if indexed_only else roots):
             base = root/'attach'/group
             if base.is_symlink():
                 continue
@@ -34,7 +36,7 @@ def image_candidates(reader, db, talker, media):
             try:
                 resolved = path.resolve()
                 if (path.is_symlink() or not path.is_file() or (resolved,preview) in seen
-                        or not any(resolved.is_relative_to(root) for root in roots)):
+                        or not safe_local(path, roots)):
                     continue
                 length = path.stat().st_size
                 if not size <= length <= size + 31:
@@ -56,20 +58,7 @@ def image_candidates(reader, db, talker, media):
 
 
 def matches_video(path, media):
-    size = int(media.get('size') or 0)
-    digest = str(media.get('md5') or '')
-    if not 0 < size <= MAX_VIDEO_BYTES or not re.fullmatch(r'[a-f0-9]{32}', digest):
-        return False
-    try:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
-            return False
-        with path.open('rb') as handle:
-            computed = hashlib.md5()
-            for chunk in iter(lambda: handle.read(1024 * 1024), b''):
-                computed.update(chunk)
-            return computed.hexdigest() == digest
-    except OSError:
-        return False
+    return matches_file(path, media)
 
 
 def read_forward(reader, db, args):
@@ -86,7 +75,7 @@ def read_forward(reader, db, args):
                     raise reader.ReaderError('转发源消息身份不匹配', 'forward_identity_mismatch')
                 raw = reader.visible_message_content(reader.decode_message_content(dict(row)), talker, '')
                 item = dict(walk_records(parse_record(raw))).get(args.item_path)
-                if not item or item['kind'] not in {'video','image'}:
+                if not item or item['kind'] not in {'video','image','file'}:
                     raise reader.ReaderError('转发媒体子项不存在', 'forward_item_missing')
                 if selected is not None and selected != item:
                     raise reader.ReaderError('转发源消息身份不唯一', 'forward_identity_ambiguous')
@@ -95,15 +84,15 @@ def read_forward(reader, db, args):
         raise reader.ReaderError('转发源消息不存在', 'forward_source_missing')
     media = selected.get('media') or {}
     paths = []
-    if selected['kind']=='video' and media.get('md5') and 0 < media.get('size', 0) <= MAX_VIDEO_BYTES:
-        details = reader.hardlink_resources(db, {'md5':media['md5']}, 'video', None, True)
+    indexed_only = getattr(args, 'indexed_only', False)
+    if selected['kind'] in {'video', 'file'} and media.get('md5') and 0 < media.get('size', 0) <= MAX_VIDEO_BYTES:
+        details = reader.hardlink_resources(db, {'md5':media['md5']}, selected['kind'], None, True)
         candidates = [Path(p) for detail in details for p in detail.get('local_paths', [])]
-        roots = [Path(root).resolve() for root in db.resource_roots]
+        roots = [Path(root) for root in db.resource_roots]
         def accept(path):
-            return (any(path.resolve().is_relative_to(root) for root in roots)
-                    and matches_video(path, media))
+            return matches_file(path, media, roots=roots)
         paths = [str(p.resolve()) for p in candidates if accept(p)]
-        if not paths:
+        if not paths and not indexed_only and selected['kind'] == 'video':
             # macOS stores attachments opened within a merged forward in Rec.
             # Search only this conversation's cache and verify full file bytes;
             # a bare child filename (e.g. 1.mp4) is never an identity.
@@ -116,7 +105,7 @@ def read_forward(reader, db, args):
                         break
                 if paths:
                     break
-    resources = image_candidates(reader,db,talker,media) if selected['kind']=='image' else [{'local_paths':[p]} for p in dict.fromkeys(paths)]
+    resources = image_candidates(reader,db,talker,media,indexed_only=indexed_only) if selected['kind']=='image' else [{'local_paths':[p]} for p in dict.fromkeys(paths)]
     return {'contract':'forward_resource_v1', 'talker':talker, 'local_id':args.local_id,
             'server_id':args.server_id, 'create_time':args.create_time, 'item_path':args.item_path,
             'media':media, 'resources':resources}

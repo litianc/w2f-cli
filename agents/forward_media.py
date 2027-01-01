@@ -1,14 +1,14 @@
-"""Durable, per-child image/video delivery for merged-forward records."""
+"""Durable, per-child media delivery for merged-forward records."""
 import hashlib
 import json
-import os
 import re
 import subprocess
 from pathlib import Path
 from integrations import readerd_client as rpc, media_stage
 
 from integrations.forward_records import parse_record, walk_records
-from integrations.reader_forward import matches_video
+from integrations.file_messages import matches_file
+from agents import media_retry
 
 
 def _item_plan(row, records, record_parts, kind):
@@ -33,6 +33,38 @@ def image_plan(row,records,record_parts):
     return _item_plan(row,records,record_parts,'image')
 
 
+def file_plan(row,records,record_parts):
+    return _item_plan(row,records,record_parts,'file')
+
+
+def resources(mirror, config, row, item):
+    position = item['path']
+    if not re.fullmatch(r'\d+(?:\.\d+)*', position):
+        raise mirror.CliError('resource_invalid: 转发子项身份无效')
+    command = [str(config.get('wechat_reader') or mirror.WECHAT_READER), 'forward-resource',
+               '--talker', row['talker'], '--local-id', str(row['local_id']),
+               '--server-id', str(row.get('server_id') or 0), '--create-time', str(row['create_time']),
+               '--item-path', position, '--indexed-only']
+    try:
+        data = rpc.lookup(command[0], row, 'forward', item_path=position, indexed_only=True)
+        if data is None:
+            result = mirror.subprocess.run(command, cwd=mirror.ROOT, capture_output=True,
+                                           text=True, encoding='utf-8', timeout=12)
+            if result.returncode:
+                raise mirror.CliError('resource_missing: 无法读取转发附件')
+            data = json.loads(result.stdout).get('data', {})
+        if data.get('missing'):
+            return []
+        expected = {'contract':'forward_resource_v1','talker':row['talker'],
+                    'local_id':int(row['local_id']),'server_id':int(row.get('server_id') or 0),
+                    'create_time':int(row['create_time']),'item_path':position,'media':item['media']}
+        if any(data.get(key) != value for key, value in expected.items()):
+            raise mirror.CliError('resource_invalid: 转发附件身份不匹配')
+        return data.get('resources', [])
+    except (OSError, ValueError, subprocess.TimeoutExpired, rpc.RPCError):
+        raise mirror.CliError('resource_missing: 转发附件读取失败') from None
+
+
 def stage_video(mirror, config, row, video):
     media = video['media']
     if not re.fullmatch(r'\d+(?:\.\d+)*', video['path']):
@@ -40,42 +72,58 @@ def stage_video(mirror, config, row, video):
     directory = Path(config.get('media_dir') or mirror.MEDIA_DIR).expanduser()
     namespace = hashlib.sha256(str(row['talker']).encode()).hexdigest()[:16]
     path = directory / f"{config['binding_id']}-{namespace}-{int(row['local_id'])}-forward-{video['path']}.mp4"
-    if matches_video(path, media):
+    if directory.is_symlink() or path.is_symlink():
+        raise mirror.CliError('resource_invalid: 暂存路径异常')
+    if matches_file(path, media):
         return str(path)
-    command = [str(config.get('wechat_reader') or mirror.WECHAT_READER), 'forward-resource',
-               '--talker', row['talker'], '--local-id', str(row['local_id']),
-               '--server-id', str(row.get('server_id') or 0), '--create-time', str(row['create_time']),
-               '--item-path', video['path']]
     try:
-        data = rpc.lookup(command[0], row, 'forward', item_path=video['path'])
-        if data is None:
-            result = mirror.subprocess.run(command, cwd=mirror.ROOT, capture_output=True,
-                                           text=True, encoding='utf-8', timeout=60)
-            if result.returncode:
-                raise mirror.CliError('resource_missing: 转发视频读取失败，请检查读取器扩展及本机下载状态')
-            data = json.loads(result.stdout).get('data', {})
-        expected = {'contract':'forward_resource_v1','talker':row['talker'],
-                    'local_id':int(row['local_id']),'server_id':int(row.get('server_id') or 0),
-                    'create_time':int(row['create_time']),'item_path':video['path'],'media':media}
-        if any(data.get(key) != value for key, value in expected.items()):
-            raise mirror.CliError('resource_invalid: 转发视频资源身份不匹配')
-        for resource in data.get('resources', []):
+        for resource in resources(mirror, config, row, video):
             for local_path in resource.get('local_paths', []):
                 source = Path(local_path)
-                if not matches_video(source, media):
+                if (not matches_file(source, media, roots=config.get('resource_roots'))
+                        or source.resolve().is_relative_to(directory.resolve())):
                     continue
-                directory.mkdir(parents=True, exist_ok=True)
-                media_stage.copy(source, path, int(media['size']))
-                if matches_video(path, media):
+                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                media_stage.copy(source, path, media['size'])
+                if matches_file(path, media):
                     return str(path)
                 path.unlink(missing_ok=True)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        raise mirror.CliError('resource_missing: 转发视频读取或暂存失败') from None
-    raise mirror.CliError('resource_missing: 本机未找到完整转发视频；请在微信内下载后重试')
+    except (OSError, ValueError, OverflowError):
+        raise mirror.CliError('resource_missing: 转发视频暂存失败') from None
+    raise mirror.CliError('resource_missing: 本机未找到完整转发视频')
+
+
+def stage_child(mirror, config, row, item, kind):
+    if kind == 'video':
+        return stage_video(mirror, config, row, item), False
+    if kind == 'image':
+        from agents.forward_images import stage_image
+        return stage_image(mirror, config, row, item)
+    from agents.file_messages import stage_verified
+    enriched = {**row, 'binding_id': config['binding_id'], 'media_dir': config.get('media_dir'),
+                'resource_roots': config.get('resource_roots')}
+    for resource in resources(mirror, config, row, item):
+        for value in resource.get('local_paths', []):
+            if matches_file(value, item['media'], roots=config.get('resource_roots')):
+                return stage_verified(mirror, enriched, Path(value), item['media'],
+                                      suffix='-forward-' + item['path']), False
+    raise mirror.CliError('resource_missing: 未找到完整转发文件')
+
+
+def upload_args(mirror, kind, path):
+    if kind == 'video':
+        cover = Path(path).with_suffix('.cover.jpg')
+        if cover.is_symlink():
+            raise mirror.CliError('resource_invalid: 视频封面暂存路径异常')
+        if not cover.is_file():
+            cover = mirror.video_cover(Path(path))
+        if cover:
+            return ['--video', path, '--video-cover', str(cover)]
+    return ['--image' if kind == 'image' else '--file', path]
 
 
 def deliver_media(mirror, config, store, message, row, plan, text_index):
-    items = [(item,'video') for item in plan.get('videos',[])] + [(item,'image') for item in plan.get('images',[])]
+    items = [(item, kind) for kind in ('image', 'video', 'file') for item in plan.get(kind+'s', [])]
     for item, kind in sorted(items,key=lambda value:value[0]['record_number']):
         if item['text_part'] != text_index:
             continue
@@ -96,7 +144,7 @@ def deliver_media(mirror, config, store, message, row, plan, text_index):
             continue
         parent = store.delivery(message['id'], f'text-{text_index}')
         target = ['+messages-reply', '--message-id', parent['feishu_message_id']]
-        media_label = '视频' if kind=='video' else '图片'
+        media_label = {'image':'图片','video':'视频','file':'文件'}[kind]
         label = f"{item['name']}：（转发记录第 {item['record_number']} 条{media_label}）"
         send = lambda suffix, args: mirror.send_part(config, store, message, part+suffix, target+args)
         # Text replies have receipts too. In particular, a lost fallback
@@ -105,6 +153,11 @@ def deliver_media(mirror, config, store, message, row, plan, text_index):
             pending = store.delivery(message['id'], part+suffix)
             if pending and pending['state'] != 'sent':
                 mirror.send_part(config,store,message,part+suffix,json.loads(pending['payload_json']))
+        fallback = store.delivery(message['id'], part+'-fallback')
+        if fallback and fallback['state'] == 'sent' and not config.get('_retry_media'):
+            if '等待补发' in fallback['payload_json']:
+                media_retry.register(store, config, message['id'], kind, ref, fallback['feishu_message_id'], '附件尚未就绪')
+                continue
         if (job and job['state'] == 'placeholder' and not config.get('_retry_media')
                 and not (receipt and receipt['state'] in {'sending','uncertain'})):
             send('-fallback', ['--text', label + f'[{media_label}资源不可用，待人工排查]'])
@@ -113,8 +166,8 @@ def deliver_media(mirror, config, store, message, row, plan, text_index):
             store.add_media_job(message['id'], kind, ref, None, 'pending')
         path = None
         try:
-            if kind=='video':
-                path, preview = stage_video(mirror, config, row, item),False
+            if kind != 'image':
+                path, preview = stage_child(mirror, config, row, item, kind)
             else:
                 from agents.forward_images import stage_image, freeze_attempt
                 refresh = bool(receipt and receipt['state']=='pending' and receipt['attempted_at'] is None)
@@ -127,16 +180,9 @@ def deliver_media(mirror, config, store, message, row, plan, text_index):
             with store.connect() as db:
                 db.execute("UPDATE media_jobs SET staging_path=? WHERE message_id=? AND source_ref=?", (path,message['id'],ref))
             send('-name', ['--text', label + ('（原图未同步，已发送缩略图）' if preview else '')])
-            cover = None
-            args = ['--image',path]
-            if kind=='video':
-                cover = Path(path).with_suffix('.cover.jpg')
-                if cover.is_symlink():
-                    raise mirror.CliError('resource_invalid: 视频封面暂存路径异常')
-                if not cover.is_file():
-                    cover = mirror.video_cover(Path(path))
-                args = ['--video', path, '--video-cover', str(cover)] if cover else ['--file', path]
-            else:
+            args = upload_args(mirror, kind, path)
+            cover = args[-1] if '--video-cover' in args else None
+            if kind == 'image':
                 # Only a definite rejection permits different upload bytes or
                 # format. Never change an unknown delivery's saved payload.
                 with store.connect() as db:
@@ -148,6 +194,9 @@ def deliver_media(mirror, config, store, message, row, plan, text_index):
                     quality='thumbnail' if preview else 'original'
                     note='原图未同步，本次补发缩略图' if preview else '已获取原图，本次补发原图'
                     send('-quality-'+quality,['--text',label+'（'+note+'）'])
+            root = Path(config.get('media_dir') or mirror.MEDIA_DIR).expanduser()
+            if Path(path).is_relative_to(root) or Path(path).is_relative_to(root.resolve()):
+                media_retry.validate_upload(mirror, args, root, item['media'])
             send('', args)
             store.add_media_job(message['id'], kind, ref, path, 'uploaded')
             mirror.cleanup_staged(path)
@@ -164,13 +213,20 @@ def deliver_media(mirror, config, store, message, row, plan, text_index):
             if receipt and receipt['state'] in {'sending','uncertain'}:
                 store.add_media_job(message['id'], kind, ref, path, 'manual', '媒体发送回执不确定，请先核对飞书消息')
                 raise mirror.DeliveryUncertain('转发媒体发送回执不确定，请核对后重试') from None
-            store.add_media_job(message['id'], kind, ref, path, 'placeholder', mirror.safe_error(exc))
-            send('-fallback', ['--text', label + f'[{media_label}资源不可用，待人工排查]'])
+            if (str(exc).startswith('resource_missing') and not config.get('_retry_media')
+                    and any(m.get('md5') and 0 < m.get('size', 0) <= 100*1024*1024
+                            for m in (item['media'], item['media'].get('thumbnail') or {}))):
+                parent = send('-fallback', ['--text', label + f'[{media_label}尚未就绪，等待补发]'])
+                media_retry.register(store, config, message['id'], kind, ref,
+                                     parent['data']['message_id'], mirror.safe_error(exc))
+            else:
+                store.add_media_job(message['id'], kind, ref, path, 'placeholder', mirror.safe_error(exc))
+                send('-fallback', ['--text', label + f'[{media_label}资源不可用，待人工排查]'])
 
 
 def has_media_failures(store, message_id):
     with store.connect() as db:
-        return bool(db.execute("SELECT 1 FROM media_jobs WHERE message_id=? AND (source_ref LIKE 'forward-video:%' OR source_ref LIKE 'forward-image:%') AND state!='uploaded' LIMIT 1", (message_id,)).fetchone())
+        return bool(db.execute("SELECT 1 FROM media_jobs WHERE message_id=? AND (source_ref LIKE 'forward-video:%' OR source_ref LIKE 'forward-image:%' OR source_ref LIKE 'forward-file:%') AND state!='uploaded' LIMIT 1", (message_id,)).fetchone())
 
 
 def queue_video_repair(mirror, store, config, message_id):
@@ -212,11 +268,12 @@ def queue_media_repair(mirror, store, config, message_id, kind):
     for item in plan[section]:
         ref = 'forward-' + kind + ':' + item['path']
         with store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             exists = db.execute('SELECT id,state,attempts FROM media_jobs WHERE message_id=? AND source_ref=?', (message_id, ref)).fetchone()
-            if exists and exists['state'] in {'placeholder','failed','manual'}:
+            if exists and exists['state'] in {'placeholder','failed','manual','auto'}:
                 db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                            (f"media_retry_base:{exists['id']}",json.dumps(exists['attempts'])))
-                db.execute("UPDATE media_jobs SET state='pending',updated_at=0 WHERE id=?",(exists['id'],))
+                db.execute("UPDATE media_jobs SET state='pending',updated_at=0,next_attempt_at=NULL WHERE id=?",(exists['id'],))
         if not exists:
             store.add_media_job(message_id, kind, ref, None, 'pending')
     return {'queued':True, 'message':'转发媒体已排队；正文保留，已有成功回执不会重复发送'}

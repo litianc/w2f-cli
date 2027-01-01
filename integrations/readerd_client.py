@@ -220,7 +220,10 @@ class Client:
     def _p0_media(self, params):
         args = [str(self.cli), params['kind'] + '-resource']
         for key, value in params.items():
-            if key != 'kind' and value is not None:
+            if key == 'indexed_only':
+                if value:
+                    args.append('--indexed-only')
+            elif key != 'kind' and value is not None:
                 args.extend(['--' + key.replace('_', '-'), str(value)])
         try:
             proc = subprocess.run(args, capture_output=True, timeout=self.timeout)
@@ -372,6 +375,11 @@ def prefetch(reader, requests):
                     values[json.dumps(req, sort_keys=True)] = value
         except Unavailable:
             pass  # caller still owns its original CLI fallback
+        except RPCError as exc:
+            # A pre-indexed-only daemon cannot accept this batch. Individual
+            # forward lookups keep the flag and safely produce placeholders.
+            if str(exc) != 'invalid_params' or not any(req.get('indexed_only') for req in requests):
+                raise
     token = _prefetched.set(values)
     try:
         yield

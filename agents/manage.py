@@ -15,6 +15,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from .storage import MirrorStore
+from . import media_retry
 from .chat_creation import CliRequestError, CreateValidationError, create_target
 from .paths import DATA_DIR, DEFAULT_CONFIG, ROOT, runtime_paths
 from . import autostart
@@ -31,7 +32,7 @@ def read_config(path):
 def write_runtime_config(value,path):
     # All values accepted from the browser are allowlisted separately. Runtime
     # paths are supplied only by local config/CLI, never arbitrary HTTP bodies.
-    value={k:v for k,v in value.items() if k in SETUP_FIELDS|{'sqlite_file','data_dir','media_dir','log_dir','state_file','wechat_reader','realtime_wakeup','realtime_stream_url','sender_map','macos_image_key_derivation','image_original_wait_seconds','image_original_auto_retry','source_min_interval','profile_mode','interval'}}
+    value={k:v for k,v in value.items() if k in SETUP_FIELDS|media_retry.CONFIG_KEYS|{'sqlite_file','data_dir','media_dir','log_dir','state_file','wechat_reader','realtime_wakeup','realtime_stream_url','sender_map','macos_image_key_derivation','image_original_wait_seconds','image_original_auto_retry','source_min_interval','profile_mode','interval'}}
     path=Path(path);path.parent.mkdir(parents=True,exist_ok=True)
     tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n',encoding='utf-8');tmp.chmod(0o600);tmp.replace(path)
 
@@ -428,8 +429,8 @@ class Manager:
         if resource=='confirmations':return s.list_confirmations()
         if resource=='media-failures':
             from agents.image_original import retry_status
-            return [{**{k:v for k,v in r.items() if k not in {'source_ref','staging_path'}},
-                     **(retry_status(s,r) if r['media_type']=='image_original' else {})} for r in s.list_media_failures()]
+            return [{**{k:v for k,v in r.items() if k not in {'source_ref','staging_path','parent_id','retry_delays'}},
+                     **(retry_status(s,r) if r['media_type']=='image_original' else media_retry.status(r))} for r in s.list_media_failures()]
         if resource=='uncertain':return s.uncertain_deliveries()
         if resource=='setup':return setup_status(self.config_path,s.path)
         if resource=='autostart':return self.autostart_status()
@@ -615,15 +616,18 @@ class Manager:
             result=register_historical(s,int(data['id']))
         elif resource=='media-failures' and op=='retry':
             with s.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
                 row=db.execute('SELECT * FROM media_jobs WHERE id=?',(int(data['id']),)).fetchone()
                 if not row or row['state']=='uploaded':raise ValueError('失败项不存在或已成功')
-                if row['state'] == 'pending':
+                if row['state'] == 'delivery_unknown':
+                    raise ValueError('发送结果不确定，请先核对飞书回执')
+                if row['state'] == 'pending' and row['next_attempt_at'] is None:
                     db.execute('UPDATE media_jobs SET updated_at=0 WHERE id=?',(row['id'],))
                 elif row['state'] != 'processing':
                     if row['media_type']=='image_original':
                         db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(f"image-original-auto:{row['id']}",json.dumps({'active':False,'next_attempt_at':None})))
                     db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(f"media_retry_base:{row['id']}",json.dumps(row['attempts'])))
-                    db.execute("UPDATE media_jobs SET state='pending',updated_at=0 WHERE id=?",(row['id'],))
+                    db.execute("UPDATE media_jobs SET state='pending',updated_at=0,next_attempt_at=NULL WHERE id=?",(row['id'],))
             result={'queued':True,'message':'已排队；绑定运行时处理，停止时保留待办'}
         elif resource=='uncertain' and op=='receipt':
             if not data.get('confirm'):raise ValueError('需要明确确认回执')
@@ -639,7 +643,19 @@ class Manager:
             if sender.get('id')!=binding['lark_app_id']:raise ValueError('回执消息不是该发送应用发出的')
             args=json.loads(row['payload_json'])
             if '--text' in args and found.get('content')!=args[args.index('--text')+1]:raise ValueError('回执正文不一致，请核对原消息和表情转换')
-            s.set_delivery(int(data['message_id']),data['part'],'sent',data['remote_id']);result={'confirmed':True}
+            s.set_delivery(int(data['message_id']),data['part'],'sent',data['remote_id'])
+            with s.connect() as db:
+                jobs = db.execute("SELECT * FROM media_jobs WHERE message_id=? AND state='delivery_unknown'",
+                                  (row['message_id'],)).fetchall()
+            for job in jobs:
+                if media_retry.part_for(job['source_ref']) == data['part']:
+                    root = Path(read_config(self.config_path)['media_dir']).expanduser().resolve()
+                    media_retry.finish(s, dict(job), root)
+                elif media_retry.part_for(job['source_ref']) + '-quality-thumbnail' == data['part']:
+                    with s.connect() as db:
+                        db.execute("UPDATE media_jobs SET state='manual',error='说明回执已核实，可补发附件' WHERE id=?",
+                                   (job['id'],))
+            result={'confirmed':True}
         elif resource=='autostart':
             if op=='register':result={'task':autostart.TASK_NAME,**autostart.task_register(self.config_path,s.path)}
             elif op=='unregister':result={'task':autostart.TASK_NAME,**autostart.task_unregister()}

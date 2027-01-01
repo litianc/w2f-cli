@@ -12,5 +12,10 @@
   "source_min_interval": 10,
   "image_original_wait_seconds": 5,
   "image_original_auto_retry": true,
+  "media_auto_retry_enabled": true,
+  "file_wait_seconds": 5,
+  "file_auto_retry_enabled": true,
+  "file_auto_retry_delays": [30, 120, 600],
+  "forward_auto_retry_enabled": true,
   "sender_map": {}
 }
