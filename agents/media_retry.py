@@ -6,11 +6,14 @@ import time
 from pathlib import Path
 
 from integrations.file_messages import file_share, matches_file, safe_local
+from agents import video_messages
 
 
 DEFAULT_DELAYS = (30, 120, 600)
+VIDEO_DELAYS = (30, 120, 600, 1800)
 TYPES = ('file', 'forward', 'forward_image', 'forward_video', 'forward_file', 'join_history')
-CONFIG_KEYS = {'file_wait_seconds', 'resource_roots', 'join_history_sync_enabled',
+CONFIG_KEYS = {'file_wait_seconds', 'video_wait_seconds', 'video_retry_delays',
+               'resource_roots', 'join_history_sync_enabled',
                'join_history_max_items', 'join_history_types', 'join_history_accounts'} | {
     f'{prefix}_auto_retry_{key}' for prefix in ('media', *TYPES) for key in ('enabled', 'delays')
 }
@@ -20,6 +23,8 @@ def policy(config, ref, *, pending=False):
     """A disabled ancestor wins. The most specific delay list replaces the parent."""
     family = ref.partition(':')[0].replace('-', '_')
     prefixes = ['media', 'file'] if family == 'file_attachment' else ['media', 'forward', family]
+    if family == 'video_attachment':
+        prefixes = ['media']
     if family == 'join_history':
         prefixes = ['media', family]
         if config.get('join_history_sync_enabled') is not True:
@@ -29,6 +34,10 @@ def policy(config, ref, *, pending=False):
         if config.get(prefix + '_auto_retry_enabled', True) is not True:
             return ()
         delays = config.get(prefix + '_auto_retry_delays', delays)
+    if family == 'video_attachment':
+        delays = config.get('video_retry_delays', config.get('media_auto_retry_delays', VIDEO_DELAYS))
+        if delays is None:
+            return ()
     if delays is None:
         if pending:
             # Preserve the original immediate check + five probes on pre-v6 configs.
@@ -54,7 +63,7 @@ def register(store, config, message_id, kind, ref, parent, error, *, pending=Fal
     elif pending:
         state = 'pending'
     else:
-        state = 'auto' if ref == 'file-attachment' or ref.startswith('join-history:') else 'placeholder'
+        state = 'auto' if ref in ('file-attachment', 'video-attachment') or ref.startswith('join-history:') else 'placeholder'
     with store.connect() as db:
         db.execute('BEGIN IMMEDIATE')
         existing = db.execute('SELECT * FROM media_jobs WHERE message_id=? AND source_ref=?',
@@ -175,14 +184,17 @@ def _history(mirror, config, store, message, row, job):
     return attachment(mirror, config, store, message, row, job)
 
 
-HANDLERS = {'join-history': _history, 'file-attachment': _file, 'forward-image': _forward,
+HANDLERS = {'join-history': _history, 'file-attachment': _file, 'video-attachment': video_messages.retry,
+            'forward-image': _forward,
             'forward-video': _forward, 'forward-file': _forward}
 
 
 def validate_upload(mirror, args, root, metadata):
     path = Path(args[1])
     valid = safe_local(path, [root])
-    if valid and args[0] == '--image' and not metadata.get('history'):
+    if valid and 'video_stamp' in metadata:
+        valid = video_messages.valid_upload(args, root, metadata)
+    elif valid and args[0] == '--image' and not metadata.get('history'):
         manifest = path.with_suffix('.json')
         valid = (safe_local(manifest, [root]) and path.stat().st_size <= 100 * 1024 * 1024
                  and hashlib.sha256(path.read_bytes()).hexdigest() == json.loads(manifest.read_text())['sha256'])
@@ -212,12 +224,14 @@ def recover(mirror, config, store, job):
     if receipt and (receipt['state'] != 'pending' or receipt['attempted_at'] is not None):
         raise mirror.DeliveryUncertain('媒体回执待核对')
     if job['parent_id']:
-        parent_part = 'fallback' if ref == 'file-attachment' else part + '-fallback'
+        parent_part = 'fallback' if ref in ('file-attachment', 'video-attachment') else part + '-fallback'
         parent = store.delivery(message['id'], parent_part)
         if not parent and ref.startswith('join-history:'):
             parent = store.delivery(message['id'], part + '-caption')
         if not parent or parent['state'] != 'sent' or parent['feishu_message_id'] != job['parent_id']:
             raise ValueError('缺少匹配的占位回执')
+    elif ref == 'video-attachment':
+        raise ValueError('缺少视频占位回执')
     else:
         from agents.file_messages import repair_parent
         with store.connect() as db:
@@ -231,7 +245,8 @@ def recover(mirror, config, store, job):
     try:
         args, metadata, preview = handler(mirror, config, store, message, row, job)
     finally:
-        mirror.check_control(config, store)
+        if ref != 'video-attachment':  # Video probes check control before returning a snapshot.
+            mirror.check_control(config, store)
     job['staging_path'] = args[1]
     with store.connect() as db:
         db.execute('UPDATE media_jobs SET staging_path=? WHERE id=?', (args[1], job['id']))
@@ -250,6 +265,9 @@ def attempt(mirror, config, store, job):
         return
     mirror.check_control(config, store)
     ref = job['source_ref']
+    if not ref:
+        # handles() already settled a legacy direct video receipt.
+        return
     automatic = job['next_attempt_at'] is not None
     manual = store.setting(f'media_retry_base:{job["id"]}')
     baseline = int(manual or 0)
@@ -276,6 +294,8 @@ def attempt(mirror, config, store, job):
         recover(mirror, config, store, job)
     except mirror.ControlChanged:
         with store.connect() as db:
+            if ref == 'video-attachment':
+                cleanup(db, job, Path(config.get('media_dir') or mirror.MEDIA_DIR))
             db.execute('UPDATE media_jobs SET state=? WHERE id=?', (job['state'], job['id']))
         raise
     except Exception as exc:
@@ -296,6 +316,8 @@ def attempt(mirror, config, store, job):
             if state == 'manual':
                 error = '已转人工补发。' + error
         with store.connect() as db:
+            if ref == 'video-attachment' and not unknown and not (receipt and receipt['state'] == 'sent'):
+                cleanup(db, job, Path(config.get('media_dir') or mirror.MEDIA_DIR))
             db.execute("""UPDATE media_jobs SET state=?,attempts=attempts+1,error=?,next_attempt_at=?,updated_at=?
                           WHERE id=? AND state='processing'""", (state, error, due, now, job['id']))
 
@@ -303,6 +325,25 @@ def attempt(mirror, config, store, job):
 def handles(store, job, config):
     """Attach an already queued v5 placeholder to its receipt, never enroll old manual rows."""
     ref = job['source_ref']
+    if not ref and job['media_type'] == 'video':
+        # Old placeholders used the direct 'media' part. Only migrate a
+        # queued job if that attempt was never sent or definitively rejected.
+        receipt = store.delivery(job['message_id'], 'media')
+        parent = store.delivery(job['message_id'], 'fallback')
+        if receipt and receipt['state'] == 'sent':
+            finish(store, job, Path(config.get('media_dir') or ''))
+            return True
+        if receipt and (receipt['state'] != 'pending' or receipt['attempted_at'] is not None):
+            with store.connect() as db:
+                db.execute("UPDATE media_jobs SET state='delivery_unknown',next_attempt_at=NULL WHERE id=?", (job['id'],))
+            return True
+        parent_id = parent['feishu_message_id'] if parent and parent['state'] == 'sent' else None
+        ref = 'video-attachment'
+        with store.connect() as db:
+            db.execute('UPDATE media_jobs SET parent_id=?,source_ref=? WHERE id=? AND state=? AND updated_at=?',
+                       (parent_id, ref, job['id'], job['state'], job['updated_at']))
+        job.update(parent_id=parent_id, source_ref=ref)
+        return True
     ordinary = not ref and job['media_type'] == 'file'
     if not ordinary and (ref or '').partition(':')[0] not in HANDLERS:
         return False
@@ -310,7 +351,7 @@ def handles(store, job, config):
         with store.connect() as db:
             db.execute("UPDATE media_jobs SET state='manual',next_attempt_at=NULL WHERE id=?", (job['id'],))
         return True
-    if job['parent_id'] or ref == 'file-attachment':
+    if job['parent_id'] or ref in ('file-attachment', 'video-attachment'):
         return True
     part = part_for(ref)
     receipt = store.delivery(job['message_id'], part)

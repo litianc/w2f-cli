@@ -60,7 +60,7 @@ class VideoDelivery(unittest.TestCase):
         self.other.write_bytes(JPEG)
         self.config = dict(binding_id=1, wechat_talker='room', feishu_chat_id='chat',
                            lark_profile='fixture', initial_cursor=10, media_dir=str(self.stage),
-                           data_dir=str(self.root), sender_map={'fixture': '测试'})
+                           data_dir=str(self.root), sender_map={'fixture': '测试'}, video_wait_seconds=0)
         self.row = dict(talker='room', local_id=11, create_time=11, kind_name='video',
                         sender_wxid='fixture', text='[视频]')
         self.following = dict(self.row, local_id=12, create_time=12, kind_name='text', text='下一条')
@@ -101,8 +101,8 @@ class VideoDelivery(unittest.TestCase):
         self.assertEqual(self.store.message_state('room:12'), 'sent')
         with self.store.connect() as db:
             job, = db.execute('SELECT * FROM media_jobs').fetchall()
-            self.assertEqual((job['media_type'], job['state']), ('video', 'placeholder'))
-            self.assertTrue(job['error'].startswith('resource_invalid:'))
+            self.assertEqual((job['media_type'], job['state']), ('video', 'auto'))
+            self.assertTrue(job['error'].startswith(('resource_invalid:', 'resource_missing:')))
             self.assertFalse(db.execute("SELECT 1 FROM deliveries WHERE state IN ('sending','uncertain')").fetchone())
         self.assertEqual(list(self.stage.iterdir()), [self.other])
 
@@ -160,16 +160,17 @@ class VideoDelivery(unittest.TestCase):
             self.assert_placeholder()
         self.assertEqual(path.read_bytes(), MP4)
 
-    def test_downloaded_jpeg_is_removed(self):
+    def test_url_without_local_video_is_never_fetched(self):
         response = unittest.mock.MagicMock()
         response.__enter__.return_value = response
         response.read.return_value = JPEG
         response.headers = {'Content-Type': 'video/mp4'}
         self.row['text'] = '<video url="https://example.test/movie"/>'
-        with patch.object(mirror.urllib.request, 'urlopen', return_value=response):
+        with patch.object(mirror.urllib.request, 'urlopen', return_value=response) as download:
             self.assert_placeholder()
+        download.assert_not_called()
 
-    def test_invalid_local_candidate_still_allows_valid_download(self):
+    def test_invalid_local_candidate_never_triggers_remote_download(self):
         path = self.root / 'partial.mp4'
         path.write_bytes(b'')
         self.paths = [path]
@@ -179,10 +180,8 @@ class VideoDelivery(unittest.TestCase):
         response.read.return_value = MP4
         response.headers = {'Content-Type': 'video/mp4'}
         with patch.object(mirror.urllib.request, 'urlopen', return_value=response) as download:
-            mirror.recover_once(self.config, self.store, History([self.row]))
-        download.assert_called_once()
-        self.assertEqual(sum('--video' in cmd for cmd in self.calls), 1)
-        self.assertEqual(self.store.message_state('room:11'), 'sent')
+            self.assert_placeholder()
+        download.assert_not_called()
         self.assertEqual(path.read_bytes(), b'')
         self.assertEqual(list(self.stage.iterdir()), [self.other])
 

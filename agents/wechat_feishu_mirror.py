@@ -574,13 +574,16 @@ def reader_media_result(row: dict[str, Any], *, preview_only: bool = False, forc
     # Rion uses a boolean flag. Its positional chat argument silently accepts
     # a trailing "true", which makes the lookup return an empty resource list.
     cmd = [str(row.get("_reader") or WECHAT_READER), "media", "--talker", talker, "--local-id", local_id, "--include-local-paths"]
-    if row.get('_wda_file'):
+    if row.get('_wda_file') or row.get('_wda_video'):
         cmd.append("true")
+    if row.get('_wda_video') and row.get('_video_recheck'):
+        cmd.append("--local-only")
     server_id = str(row.get("server_id") or "")
     if server_id:
         cmd.extend(["--server-id", server_id])
     def lookup_timeout(command):
-        remaining = row.get('_file_lookup_deadline', row.get('_image_lookup_deadline', float('inf'))) - time.monotonic()
+        remaining = row.get('_video_lookup_deadline', row.get('_file_lookup_deadline',
+                            row.get('_image_lookup_deadline', float('inf')))) - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(command, 0)
         return min(45, remaining)
@@ -595,7 +598,7 @@ def reader_media_result(row: dict[str, Any], *, preview_only: bool = False, forc
     else:
         try:
             proc = subprocess.run(cmd, cwd=ROOT, text=True, encoding="utf-8", capture_output=True, timeout=lookup_timeout(cmd))
-            if (not row.get('_wda_file') and proc.returncode == 2
+            if (not row.get('_wda_file') and not row.get('_wda_video') and proc.returncode == 2
                     and "--include-local-paths" in proc.stderr and "expected one argument" in proc.stderr):
                 # Older WDA adapters require the explicit value. Keep deployed
                 # Windows readers working until they are updated.
@@ -607,7 +610,24 @@ def reader_media_result(row: dict[str, Any], *, preview_only: bool = False, forc
             payload = json.loads(proc.stdout)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             return [], False
-    resources = list(payload.get('data', payload).get('resources', []))
+    data = payload.get('data', payload)
+    resources = list(data.get('resources', []))
+    if kind == 'video':
+        # Older readerd versions expose video only through the paired media
+        # CLI. Return raw candidates for authorization before any file access.
+        if data.get('missing') or any(str(data[k]) != str(row.get(k) or 0)
+                                      for k in ('talker', 'local_id', 'server_id', 'create_time') if k in data):
+            return [], False
+        if row.get('resource_roots') is None:
+            row['resource_roots'] = data.get('resource_roots')
+        sizes = row['_video_sizes'] = {}
+        for resource in resources:
+            if resource.get('thumbnail_only') or resource.get('thumbnail'):
+                continue
+            for value in [*(resource.get('local_paths') or []), resource.get('local_path')]:
+                if isinstance(value, str) and value:
+                    sizes.setdefault(Path(value), []).extend([resource.get('size'), resource.get('length')])
+        return list(sizes), False
     available = [r for r in resources if any(Path(p).expanduser().is_file() for p in
                  [*(r.get('local_paths') or []), *([r['local_path']] if r.get('local_path') else [])])]
     if (direct is None and row.get('kind_name') == 'image' and row.get('create_time') and
@@ -746,6 +766,9 @@ def stage_media(row: dict[str, Any], kind: str) -> tuple[str | None, bool]:
     queried again on staging failure so normal delivery needs one reader call.
     Upload/permission failures do not silently downgrade the selected image.
     """
+    if kind == 'video':
+        from agents.video_messages import stage
+        return stage(sys.modules[__name__], row), False
     if kind == 'file':
         from integrations.file_messages import file_share
         if file_share(row):
@@ -790,8 +813,6 @@ def stage_media(row: dict[str, Any], kind: str) -> tuple[str | None, bool]:
                 return None, True
             attempted_paths.add(source_path)
             try:
-                if kind == 'video':
-                    require_video(source_path)
                 if source_path.stat().st_size == 0:
                     raise CliError('decode_failed: 本机媒体资源为空')
                 media_dir.mkdir(parents=True, exist_ok=True)
@@ -803,8 +824,6 @@ def stage_media(row: dict[str, Any], kind: str) -> tuple[str | None, bool]:
                     path = next((media_dir / f"{namespace}-{local_id}{ext}" for ext in (".png",".jpg",".gif",".webp") if (media_dir / f"{namespace}-{local_id}{ext}").is_file()), path)
                 else:
                     media_stage.copy(source_path, path)
-                if kind == 'video':
-                    require_video(path, staged=True)
                 if thumbnail_only:
                     row['_image_quality_reason'] = str(last_error).split(':', 1)[0] if last_error else 'original_unavailable'
                 return str(path), thumbnail_only
@@ -846,11 +865,7 @@ def stage_media(row: dict[str, Any], kind: str) -> tuple[str | None, bool]:
             ext = {"image": ".jpg", "video": ".mp4", "file": ".bin", "voice": ".ogg"}.get(kind, ".bin")
         media_dir.mkdir(parents=True, exist_ok=True)
         path = media_dir / f"{namespace}-{local_id}{ext}"
-        if kind == 'video':
-            media_stage.decoded(path, payload)
-            require_video(path, staged=True)
-        else:
-            path.write_bytes(payload)
+        path.write_bytes(payload)
         return str(path), thumbnail_only
     except Exception as exc:
         if isinstance(exc,CliError):raise
@@ -1173,7 +1188,10 @@ def send_row(config: dict[str, Any], row: dict[str, Any], state: dict[str, Any],
         transcript = str(row.get('voice_transcript') or row.get('voiceTranscript') or '').strip()
         if kind in {'voice','audio'} and transcript:
             result=send('text-0',target+['--text',f'{name}：{transcript}'])
-        elif kind in {'sticker','emoji','image','video','file','voice','audio','media'}:
+        elif kind == 'video':
+            from agents.video_messages import deliver
+            result, placeholder = deliver(sys.modules[__name__], config, store, message, row, name, target)
+        elif kind in {'sticker','emoji','image','file','voice','audio','media'}:
             # A saved receipt lets an upload survive a crash after the file was
             # deleted, without attempting to download an expired URL again.
             sent_media = store.delivery(message['id'],'media')
@@ -1188,7 +1206,7 @@ def send_row(config: dict[str, Any], row: dict[str, Any], state: dict[str, Any],
                     media_retry.register(store, config, message['id'], kind, 'file-attachment',
                                          fallback['feishu_message_id'], '文件尚未就绪', pending=info['app_type']==74)
             else:
-                label = {'sticker':'表情','emoji':'表情','image':'图片','video':'视频','file':'文件','voice':'语音','audio':'语音'}.get(kind,'媒体')
+                label = {'sticker':'表情','emoji':'表情','image':'图片','file':'文件','voice':'语音','audio':'语音'}.get(kind,'媒体')
                 enriched = {**row,'binding_id':bid,'media_dir':config.get('media_dir', str(MEDIA_DIR)),
                             'macos_image_key_derivation':config.get('macos_image_key_derivation') is True}
                 try:
@@ -1215,13 +1233,7 @@ def send_row(config: dict[str, Any], row: dict[str, Any], state: dict[str, Any],
                     flag='--image' if kind in {'image','sticker','emoji'} else '--file'
                     media_args = [flag,media_input]
                     converted_voice=None
-                    if kind=='video':
-                        require_video(media_input)
-                        cover = video_cover(Path(media_input))
-                        require_video(media_input, staged=True)
-                        if cover:
-                            media_args=['--video',media_input,'--video-cover',str(cover)]
-                    elif kind in {'audio','voice'}:
+                    if kind in {'audio','voice'}:
                         media_args,converted_voice=voice_upload_args(media_input)
                     try:
                         if kind == 'file' and (info := file_share(enriched)) and info['md5']:
@@ -1232,11 +1244,8 @@ def send_row(config: dict[str, Any], row: dict[str, Any], state: dict[str, Any],
                         cleanup_staged(converted_voice)
                     store.add_media_job(message['id'],kind,None,media_input,'uploaded')
                     cleanup_staged(media_input)
-                    if kind=='video' and cover: cleanup_staged(str(cover))
                 except CliError as exc:
                     if exc.uncertain: raise
-                    if kind == 'video' and sent_media and sent_media['state'] in {'sending', 'uncertain'}:
-                        raise DeliveryUncertain('视频发送回执不确定，请先核对飞书消息') from None
                     file_info = file_share(enriched, with_type=True) if kind == 'file' else None
                     pending_file = bool(file_info and str(exc).startswith('resource_missing'))
                     body = f'{name}：[文件尚未就绪，等待补发] {file_info["name"]}' if pending_file else f'{name}：[{label}资源不可用，待人工排查]'
@@ -1308,7 +1317,11 @@ def video_cover(path):
         return None
     cover = path.with_suffix('.cover.jpg')
     try:
-        result=subprocess.run([encoder,'-v','error','-y','-protocol_whitelist','file','-i',str(path),'-frames:v','1','-vf','scale=640:-2',str(cover)],capture_output=True,timeout=30)
+        ordinary = path.name.startswith('video-')
+        result = subprocess.run([encoder, '-v', 'error', '-n' if ordinary else '-y',
+                                 '-protocol_whitelist', 'file', '-i', str(path),
+                                 '-frames:v', '1', '-vf', 'scale=640:-2', str(cover)],
+                                capture_output=True, timeout=3 if ordinary else 30)
         return cover if result.returncode==0 and cover.exists() else None
     except (OSError,subprocess.TimeoutExpired): return None
 

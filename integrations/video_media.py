@@ -10,7 +10,7 @@ _BRANDS = {b'isom', b'mp41', b'mp42', b'avc1', b'M4V ', b'M4VH', b'qt  ',
 _IMAGES = {b'heic', b'heix', b'hevc', b'hevx', b'mif1', b'msf1', b'avif', b'avis'}
 
 
-def _bmff(stream, size):
+def _bmff(stream, size, complete):
     # Reserve up to eight 16-byte box headers within the 4 KiB read budget.
     data = stream.read(4096 - 8 * 16)
     end = int.from_bytes(data[:4], 'big')
@@ -20,6 +20,7 @@ def _bmff(stream, size):
     if any(data[i:i+4] in _IMAGES for i in range(16, end, 4)):
         return False
     # Seek over padding, even when it extends far beyond the initial read.
+    movie = media = False
     for _ in range(8):
         box = data[end:end+16]
         if len(box) < 16:
@@ -35,8 +36,20 @@ def _bmff(stream, size):
             length = size - end
         if len(box) < header or not header <= length <= size - end:
             return False
-        if tag not in {b'free', b'wide', b'skip'}:
-            return tag in {b'mdat', b'moov', b'moof'} and length > header
+        if tag not in {b'free', b'wide', b'skip'} and not (movie or media):
+            if tag not in {b'mdat', b'moov', b'moof'} or length <= header:
+                return False
+            if not complete:
+                return True
+        if complete:
+            # A fast-start moov alone can already decode the first frame.
+            # Require the declared mdat too, in either order.
+            if tag in {b'mdat', b'moov', b'moof'} and length <= header:
+                return False
+            movie |= tag == b'moov'
+            media |= tag == b'mdat'
+            if movie and media:
+                return True
         end += length
     return False
 
@@ -72,7 +85,7 @@ def _ebml(data, suffix, size):
     return pos == end and doc_type == (b'webm' if suffix == '.webm' else b'matroska')
 
 
-def is_video(path):
+def is_video(path, *, complete=False):
     path = Path(path)
     suffix = path.suffix.lower()
     if suffix not in _BMFF and suffix not in {'.webm', '.mkv', '.avi'}:
@@ -86,7 +99,7 @@ def is_video(path):
             if not stat.S_ISREG(info.st_mode):
                 return False
             if suffix in _BMFF:
-                return _bmff(stream, info.st_size)
+                return _bmff(stream, info.st_size, complete)
             data = stream.read(4096)
         if suffix == '.avi':
             return (data[:4] == b'RIFF' and data[8:16] == b'AVI LIST' and data[20:24] == b'hdrl'
