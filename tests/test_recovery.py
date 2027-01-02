@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 from agents import wechat_feishu_mirror as m
 from agents.storage import MirrorStore
-from tests.video_fixture import MP4
+from tests.video_fixture import JPEG, MP4
 
 
 class History:
@@ -232,7 +232,12 @@ class OfflineAcceptance(unittest.TestCase):
         def stage(row,*args):
             suffix={'image':'.png','video':'.mp4','file':'.pdf','voice':'.ogg','sticker':'.gif'}[row['kind_name']]
             path=self.root/(str(row['local_id'])+suffix);path.write_bytes(MP4 if suffix == '.mp4' else b'fixture');return str(path)
-        with patch.object(m,'stage_media',side_effect=lambda row,kind:(stage(row,kind),False)),patch.object(m,'stage_sticker',side_effect=stage),patch.object(m,'video_cover',return_value=self.root/'cover.jpg'):
+        def cover(path):
+            target = path.with_suffix('.cover.jpg')
+            target.write_bytes(JPEG)
+            return target
+        self.config['media_dir'] = str(self.root)
+        with patch.object(m,'stage_media',side_effect=lambda row,kind:(stage(row,kind),False)),patch.object(m,'stage_sticker',side_effect=stage),patch.object(m,'video_cover',side_effect=cover):
             m.recover_once(self.config,self.store,History(rows,2))
             offline=[a for _,a in self.sink.sent]
             # A separate fresh database receives one source arrival per poll.

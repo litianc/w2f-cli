@@ -3,6 +3,7 @@ import hashlib
 import re
 import os
 import stat
+import sys
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -51,6 +52,15 @@ def _linked(path):
             or bool(getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
 
 
+def local_prefix(path):
+    """Normalize only known macOS system prefixes, never user components."""
+    if sys.platform == 'darwin' and path.anchor == '/' and path.parts[1:2] in (('var',), ('tmp',)):
+        prefix = Path('/', path.parts[1])
+        if prefix.resolve() == Path('/private', path.parts[1]):
+            return Path('/private', *path.parts[1:])
+    return path
+
+
 def safe_local(path, roots=None):
     """Trust only the configured root alias, never a link beneath it."""
     try:
@@ -63,8 +73,9 @@ def safe_local(path, roots=None):
                     and (os.name != 'nt' or not any(_linked(p) for p in path.parents)))
         if not isinstance(roots, (list, tuple)):
             return False
+        path = local_prefix(path)
         for value in roots:
-            root = Path(value)
+            root = local_prefix(Path(value))
             if not root.is_absolute() or '..' in root.parts:
                 continue
             canonical = root.resolve()

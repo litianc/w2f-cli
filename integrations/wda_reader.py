@@ -138,6 +138,11 @@ def map_row(talker: str, message: dict, names: dict[str, str]) -> dict:
             row["emoji_md5"] = digest
     elif base == 43 or wda_type == 62:
         kind, text = "video", content
+        digest = str(message.get("videoMd5") or "").lower()
+        if re.fullmatch(r"[0-9a-f]{32}", digest):
+            row["video_md5"] = digest
+        if message.get("videoSize"):
+            row["size"] = message["videoSize"]
     elif base == 47:
         kind, text = "emoji", content          # XML cdnurl -> stage_sticker
     elif base == 48:
@@ -337,6 +342,12 @@ def file_cache_paths(digest: str):
     return (root / f"{digest}{suffix}" for suffix in (".bin", *CONTENT_TYPES.values()))
 
 
+def video_cache_paths(digest):
+    if not re.fullmatch(r"[0-9a-f]{32}", digest):
+        return []
+    return [cache_root() / (digest + suffix) for suffix in (".mp4", ".mov")]
+
+
 def fetch_media(path: str, **params) -> tuple[bytes, str] | None:
     """Download decrypted media bytes; None on 404/absent resource."""
     query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
@@ -407,6 +418,32 @@ def cmd_media(args: argparse.Namespace) -> dict:
     base = wda_type & 0xFFFFFFFF
     server_id = str(message.get("serverId") or args.server_id or "")
     attempts: list[tuple[str, dict, str, bool]] = []
+    if base in (43, 62):
+        # Never enter the image/remote-original branch for a video cover.
+        digest = str(message.get("videoMd5") or "").lower()
+        missing = {"ok": True, "data": {"resources": []}}
+        if not re.fullmatch(r"[0-9a-f]{32}", digest) or (
+                args.server_id and str(args.server_id) != server_id):
+            return missing
+        for path in video_cache_paths(digest):
+            if path.is_file() and not path.is_symlink() and path.stat().st_size:
+                return _media_result(path, False)
+        if getattr(args, "local_only", False):
+            return missing
+        fetched = fetch_media("/api/chat/media/video", md5=digest, username=talker,
+                              server_id=server_id or None)
+        if not fetched or not fetched[0] or fetched[1] not in ("video/mp4", "video/quicktime"):
+            return missing
+        target = cache_root() / (digest + CONTENT_TYPES[fetched[1]])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with target.open("xb") as stream:
+                stream.write(fetched[0])
+        except FileExistsError:
+            return missing
+        return _media_result(target, False)
+    if getattr(args, "local_only", False):
+        return {"ok": True, "data": {"resources": []}}
     if message.get("fileMd5") or (base == 49 and wda_type >> 32 == 6):
         # File previews must never trigger an image or remote-original lookup.
         return _file_media(str(message.get("fileMd5") or "").lower())
@@ -560,6 +597,7 @@ def build_parser() -> argparse.ArgumentParser:
     media.add_argument("--local-id", required=True)
     media.add_argument("--server-id")
     media.add_argument("--include-local-paths", default="true")
+    media.add_argument("--local-only", action="store_true")
     media.set_defaults(handler=cmd_media)
     return parser
 

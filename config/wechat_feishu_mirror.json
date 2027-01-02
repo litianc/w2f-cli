@@ -24,6 +24,8 @@
   "file_wait_seconds": 5,
   "file_auto_retry_enabled": true,
   "file_auto_retry_delays": [30, 120, 600],
+  "video_wait_seconds": 5,
+  "video_retry_delays": [30, 120, 600, 1800],
   "forward_auto_retry_enabled": true,
   "join_history_sync_enabled": false,
   "join_history_max_items": 100,
