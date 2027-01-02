@@ -99,6 +99,8 @@ python3 -m pip install -r requirements-voice.txt
 
 **macOS 可选读取器**。已有授权的 r266-tech/wx-cli 2.0.11+ 可使用 `python3 scripts/install_wx_cli_reader.py` 生成独立垫片，把输出的绝对路径填入 `wechat_reader` 或 `WECHAT_READER`。上游可执行文件默认是 PATH 中的 `wechat-cli`，可用 `WX_CLI_BIN` 指定路径。每页需双向全量核对，2.0.11 缺少完整成员快照证明，自动成员同步不可用。详见[安装、只读边界与限制](docs/读取器契约.md#macos-可选-wechat-cli-适配层)。
 
+**v0.5 设备配对仍需上游支持**。`wx_cli_reader.sh pairing-context` 只读核验唯一登录账号和完整可见群。原版 2.0.11 缺少[必要的快照证明](docs/读取器契约.md#wx-cli-配对所需的额外证明)，即使 `status` 就绪也会拒绝配对。成功路径仅在合成扩展上验证。
+
 **macOS 默认读取器**。从 [rion-wechat-cli 官方项目](https://github.com/Rion-Wu-tech/wechat-intelligence-hub) 安装，按微信读取 CLI 的首次接入流程授权，并确认 `reader.sh access-plan` 可读。然后为已安装读取器增加完整分页扩展，将下列路径替换为实际的引擎文件：
 
 ```bash

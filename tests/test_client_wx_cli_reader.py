@@ -1,4 +1,7 @@
-"""Exercise the installed adapter boundary and the client's durable cursor together."""
+"""Exercise the installed adapter boundary with the collector and device CLI."""
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
+import io
 import json
 import os
 from pathlib import Path
@@ -7,11 +10,91 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import uuid
 
+from client import pairing
+from client.__main__ import main
 from client.collector import Collector
+from client.device_state import atomic_write, locked
 from integrations import readerd_client as rpc
 from tests.client_fixture import make_reader
-from tests.test_wx_cli_reader import FAKE, GROUP, ROOT, message
+from tests.test_client_device_https import tls
+from tests.test_wx_cli_reader import FAKE, GROUP, ROOT, SECRET, isolated_env, message, pairing_fixture
+from w2f_protocol.relay import API_PREFIX, PROTOCOL
+
+
+class WxCliPairing(unittest.TestCase):
+    def test_pair_blocks_incomplete_proofs_then_sends_only_digests(self):
+        tmp = tempfile.TemporaryDirectory(prefix="wx pair ")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        inputs, state = root / "inputs", root / "state"
+        fake = root / "offline wechat-cli.py"
+        fake.write_text(FAKE, encoding="utf-8")
+        env = isolated_env(root, fake)
+        if os.name == "nt":
+            entry, extra = make_reader(root, f"import sys\nsys.path.insert(0, {str(ROOT)!r})\n"
+                                      "from integrations.wx_cli_reader import main\nsys.exit(main())")
+            env["CLIENT_TEST_PYTHON"] = extra["CLIENT_TEST_PYTHON"]
+        else:
+            entry = root / "wx_cli_reader.sh"
+            subprocess.run([sys.executable, str(ROOT / "scripts" / "install_wx_cli_reader.py"),
+                            "--output", str(entry)], env=env, capture_output=True, check=True)
+        ticket = dict(pairing_id=str(uuid.uuid4()), code="000042")
+        with locked(inputs, create=True):
+            tls(inputs)
+            atomic_write(inputs / "ticket", json.dumps(ticket).encode())
+            atomic_write(inputs / "consent", json.dumps([GROUP]).encode())
+        origin = "https://tenant.invalid"
+        received = []
+        device = dict(device_id=str(uuid.uuid4()), pairing_id=ticket["pairing_id"], bindings=[],
+                      expires_at=(datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat())
+
+        def exchange(ca, req):
+            self.assertEqual(ca, (inputs / "cert.pem").read_bytes())
+            if req.full_url == origin + "/health/ready":
+                self.assertIsNone(req.data)
+                self.assertFalse(req.has_header("Authorization"))
+                return dict(status="ok", api=API_PREFIX, protocol=PROTOCOL)
+            received.append((req.method, req.full_url, json.loads(req.data)))
+            return device
+
+        def cli(fixture, *args, rc=0):
+            (root / "fixture").write_text(json.dumps(fixture), encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            argv = ["client", "--state-dir", str(state), *map(str, args)]
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", argv), \
+                    patch.object(pairing, "exchange", exchange), redirect_stdout(out), redirect_stderr(err):
+                result = main()
+            self.assertEqual(result, rc, out.getvalue())
+            self.assertFalse(err.getvalue())
+            for value in (SECRET, "synthetic-account", GROUP, "private-contact", "chat-body", str(root)):
+                self.assertNotIn(value, out.getvalue() + repr(received))
+            return json.loads(out.getvalue())
+
+        args = ("pair", "--reader", entry, "--url", origin, "--ca-file", inputs / "cert.pem",
+                "--code-file", inputs / "ticket")
+        stock = pairing_fixture()
+        del stock["status"]["w2f_pairing_v1"]
+        truncated = dict(pairing_fixture(), mutate="contacts", remove=["total"])
+        for fixture in (stock, truncated):
+            self.assertEqual(cli(fixture, *args, rc=1)["error"]["code"], "reader_unavailable")
+            self.assertFalse(received)
+            self.assertFalse((state / "pairing.json").exists())
+            self.assertFalse((state / "device.key").exists())
+        good = pairing_fixture(500)
+        self.assertEqual(cli(good, *args)["device_id"], device["device_id"])
+        saved = pairing.load(state / "pairing.json")
+        account = pairing.reference(saved, "account", "synthetic-account")
+        self.assertEqual(received, [("POST", origin + API_PREFIX + "/pair", dict(ticket, account_ref=account))])
+        source = pairing.reference(saved, "group", GROUP)
+        consent = ("pair-sources", "--consent-file", inputs / "consent")
+        self.assertEqual(cli(good, *consent)["sources"], [source])
+        self.assertEqual(received[-1], ("PUT", origin + API_PREFIX + "/device/sources",
+                                        dict(account_ref=account, sources=[source])))
+        self.assertEqual(cli(truncated, "pair-status", rc=1)["error"]["code"], "reader_unavailable")
+        self.assertEqual(len(received), 2)
+        self.assertEqual(pairing.load(state / "pairing.json")["sources"], [source])
 
 
 class WxCliCollection(unittest.TestCase):

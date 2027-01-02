@@ -33,6 +33,20 @@ assert os.environ["WECHAT_CLI_DISABLE_AUTO_REFRESH"] == "1"
 assert args.count("--strict-read-only") == (0 if cmd == "media" else 1)
 secret = "SYNTHETIC_PRIVATE_VALUE"
 print(secret, file=sys.stderr)
+if fixture.get("pairing"):
+    assert cmd in ("status", "contacts")
+    assert all(Path(os.environ[k]).resolve() == root for k in
+               ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "TMPDIR", "TEMP", "TMP"))
+    print(root, "private-contact", "chat-body", file=sys.stderr)
+    def guard(event, args):
+        if event == "open":
+            assert not args[2] & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_TRUNC)
+        assert event not in ("os.mkdir", "os.remove", "os.rename", "subprocess.Popen", "socket.connect")
+    sys.addaudithook(guard)
+    if cmd == "status" and "after" in fixture:
+        calls = (root / "calls").read_text().splitlines()
+        if len(calls) > 1 and json.loads(calls[-2])[0] == "contacts":
+            fixture["status"] = fixture["after"]
 if "sleep" in fixture:
     time.sleep(fixture["sleep"])
 if "raw" in fixture:
@@ -89,6 +103,8 @@ if cmd in ("history", "timeline"):
             query["cursor"] = {"next_after_message_token":views[-1]["id"]["message_token"]}
 elif cmd in ("contacts", "members", "media"):
     data = page(cmd, fixture[cmd], offset)
+    if cmd == "contacts" and "proof" in fixture:
+        data.update(w2f_pairing_v1=fixture["proof"], total=len(fixture[cmd]))
     if cmd == "members":
         data.update(chatroom_id=arg("chatroom-id"), total=len(fixture[cmd]))
         data["query"]["chat"] = arg("chatroom-id")
@@ -115,6 +131,35 @@ def message(local, created=None, base=1, subtype=0, kind="text", text="合成消
                 sender_wxid="synthetic", sender_display_name="昵称", is_from_me=False, **extra)
 
 
+def pairing_fixture(extra=0):
+    # Synthetic extension. Stock 2.0.11's readiness alone is a negative case.
+    rows = [dict(username=name, type=kind, chat_type=chat_type, remark=SECRET + "@chatroom",
+                 display_name="chat-body", alias=SECRET)
+            for name, kind, chat_type in [
+                (GROUP, "group", "group"), ("private-contact", "friend", "private"),
+                ("service@chatroom", "official_account", "official_account"),
+                ("system@chatroom", "other", "bot"), ("fold@chatroom", "group", "folded"),
+                ("private@chatroom", "friend", "private")]]
+    rows.extend(dict(username=f"user-{n}", type="friend", chat_type="private") for n in range(extra))
+    rows.extend([dict(rows[0]), dict(rows[0], username="alpha@chatroom")])
+    for index, row in enumerate(rows):
+        row["row_id"] = str(index)
+    proof = dict(logged_in_accounts=["synthetic-account"], snapshot_id="fixture", complete=True, total=len(rows))
+    status = dict(status=dict(readiness="ready", live_read_ok=True, account=SECRET), w2f_pairing_v1=proof)
+    return dict(pairing=True, contacts=rows, status=status, proof=proof)
+
+
+def isolated_env(root, fake):
+    # Preserve the CI bootstrap guard and the Windows command interpreter.
+    env = {k: v for k, v in os.environ.items() if k.upper() in
+           {"SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR", "SYSTEMDRIVE"}
+           or k.startswith("W2F_QA_") or (k == "PYTHONPATH" and "W2F_QA_ROOT" in os.environ)}
+    for key in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+                "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR", "PATH"):
+        env[key] = str(root)
+    return dict(env, WX_CLI_BIN=str(fake), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
+
+
 class ExternalReader(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="wx reader ")
@@ -122,15 +167,22 @@ class ExternalReader(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.fake = self.root / "fake wechat-cli.py"
         self.fake.write_text(FAKE, encoding="utf-8")
-        self.env = dict(os.environ, WX_CLI_BIN=str(self.fake), HOME=str(self.root),
-                        XDG_CONFIG_HOME=str(self.root), XDG_CACHE_HOME=str(self.root),
-                        PATH=str(self.root), PYTHONUTF8="1")
+        self.env = isolated_env(self.root, self.fake)
         self.cmd = [sys.executable, str(SCRIPT)]
 
     def invoke(self, fixture, *args, error=None, stream=False):
         (self.root / "fixture").write_text(json.dumps(fixture), encoding="utf-8")
+        def snapshot():
+            return {p: (p.stat().st_mtime_ns, p.stat().st_size) for p in self.root.rglob("*")
+                    if p != self.root / "calls"}
+        if fixture.get("pairing"):
+            before = snapshot()
         proc = subprocess.run([*self.cmd, *map(str, args)], env=self.env, cwd=self.root,
                               capture_output=True, timeout=20)
+        if fixture.get("pairing"):
+            self.assertEqual(before, snapshot())
+            for private in (b"private-contact", b"chat-body", str(self.root).encode()):
+                self.assertNotIn(private, proc.stdout)
         self.assertEqual(proc.stderr, b"")
         self.assertNotIn(SECRET.encode(), proc.stdout)
         self.assertNotIn(str(self.root).encode(), proc.stdout if error else b"")
@@ -141,6 +193,8 @@ class ExternalReader(unittest.TestCase):
         result = values[-1]
         if error:
             self.assertIs(result["ok"], False)
+            self.assertEqual(set(result), {"ok", "error"})
+            self.assertEqual(set(result["error"]), {"code", "message"})
             self.assertEqual(result["error"]["code"], error)
             self.assertTrue(result["error"]["message"])
             return values[:-1]
@@ -259,6 +313,114 @@ class ExternalReader(unittest.TestCase):
         del group["nick_name"]
         self.invoke(fixture, *args, error="name_unavailable")
         self.invoke(fixture, "resolve-chat", "--", "--help", error="invalid_argument")
+
+    def test_pairing_projects_only_stable_sorted_identities_across_processes(self):
+        expected = dict(account="synthetic-account", groups=["alpha@chatroom", GROUP])
+        calls = []
+        for extra in (0, reader.PAGE, reader.PAGE):
+            self.assertEqual(self.invoke(pairing_fixture(extra), "pairing-context"), expected)
+            calls.append(["status", "--strict-read-only"])
+            for offset in range(0, extra + 1, reader.PAGE):
+                calls.append(["contacts", "--limit", str(reader.PAGE), "--offset", str(offset),
+                              "--strict-read-only"])
+            calls.append(["status", "--strict-read-only"])
+        self.assertEqual(self.calls(), calls)
+
+    def test_pairing_rejects_readiness_without_current_unique_account(self):
+        fixture = pairing_fixture()
+        del fixture["status"]["w2f_pairing_v1"]
+        self.invoke(fixture, "pairing-context", error="pairing_unverified")
+        for accounts in (None, [], [None], [""], [" "], [" a"], ["a "], ["a", "b"], ["a", "a"],
+                         ["a@chatroom"], ["display name"], [str(self.root)], ["a\\b"], [True]):
+            fixture = pairing_fixture()
+            fixture["proof"]["logged_in_accounts"] = accounts
+            self.invoke(fixture, "pairing-context", error="pairing_unverified")
+        for field in ("logged_in_accounts", "snapshot_id", "complete", "total"):
+            fixture = pairing_fixture()
+            del fixture["proof"][field]
+            self.invoke(fixture, "pairing-context", error="pairing_unverified")
+        for patch in ({"live_read_ok": False}, {"blocked_by": [SECRET]}, {"readiness": "unavailable"}):
+            fixture = pairing_fixture()
+            fixture["status"]["status"].update(patch)
+            self.invoke(fixture, "pairing-context", error="not_ready")
+        self.assertTrue(all(c == ["status", "--strict-read-only"] for c in self.calls()))
+
+    def test_pairing_rechecks_identity_and_snapshot_on_every_page_and_at_end(self):
+        fixture = pairing_fixture(reader.PAGE)
+        for patch in (dict(logged_in_accounts=[]), dict(logged_in_accounts=["different"]),
+                      dict(snapshot_id="changed"), dict(total=0), dict(complete=False)):
+            proof = dict(fixture["proof"], **patch)
+            self.invoke(dict(fixture, after=dict(fixture["status"], w2f_pairing_v1=proof)),
+                        "pairing-context", error="pairing_unverified")
+            for offset in (0, reader.PAGE):
+                self.invoke(dict(fixture, mutate="contacts", offset=offset, patch=dict(w2f_pairing_v1=proof)),
+                            "pairing-context", error="pairing_unverified")
+
+    def test_pairing_only_accepts_proven_empty_snapshot(self):
+        fixture = pairing_fixture()
+        fixture["contacts"] = []
+        self.invoke(fixture, "pairing-context", error="incomplete")
+        fixture["proof"]["total"] = 0
+        self.assertEqual(self.invoke(fixture, "pairing-context"), dict(account="synthetic-account", groups=[]))
+        self.invoke(dict(fixture, mutate="contacts", remove=["total"]), "pairing-context", error="incomplete")
+        fixture["proof"]["total"] = False
+        self.invoke(fixture, "pairing-context", error="pairing_unverified")
+
+    def test_pairing_rejects_truncation_replay_and_inconsistent_raw_counts(self):
+        fixture = dict(pairing_fixture(reader.PAGE), mutate="contacts")
+        for offset in (0, reader.PAGE):
+            for mutation in (dict(remove=["total"]), dict(patch=dict(total=True)), dict(patch=dict(total=2)),
+                             dict(patch=dict(truncated=True)), dict(patch=dict(freshness={"complete": False})),
+                             dict(patch=dict(next_offset=123)), dict(query_patch=dict(next_cursor="stale")),
+                             dict(query_patch=dict(total=999)), dict(query_patch=dict(has_more=1)),
+                             dict(query_patch=dict(offset=1)), dict(query_patch=dict(returned=1)),
+                             dict(query_patch=dict(limit=1)), dict(query_patch=dict(next_offset=0)),
+                             dict(query_patch=dict(keyword=SECRET)), dict(query_patch=dict(warnings=[SECRET]))):
+                with self.subTest(offset=offset, mutation=mutation):
+                    self.invoke(dict(fixture, offset=offset, **mutation), "pairing-context", error="incomplete")
+        for patch in (dict(has_more=False, next_offset=None), dict(next_offset=reader.PAGE+1)):
+            self.invoke(dict(fixture, query_patch=patch), "pairing-context", error="incomplete")
+        for cut in (1, 8):
+            rows = fixture["contacts"][:reader.PAGE] + fixture["contacts"][:cut] + fixture["contacts"][reader.PAGE+cut:]
+            self.invoke(dict(fixture, contacts=rows), "pairing-context", error="incomplete")
+        full = pairing_fixture(2*reader.PAGE - 8)
+        full["contacts"][reader.PAGE:] = full["contacts"][:reader.PAGE]
+        self.invoke(full, "pairing-context", error="incomplete")
+        for query in ({"offset": 0, "limit": reader.PAGE, "returned": 8},
+                      {"offset": 0, "limit": reader.PAGE, "returned": 8, "has_more": True, "next_offset": 8}):
+            self.invoke(dict(pairing_fixture(), mutate="contacts", patch=dict(query=query)),
+                        "pairing-context", error="incomplete")
+
+    def test_pairing_rejects_malformed_groups_and_partial_rows(self):
+        fixture = pairing_fixture()
+        for value in ("@chatroom", " a@chatroom", "a@chatroom ", "x@y@chatroom", "a\n@chatroom",
+                      "bad/id@chatroom", "a"*129+"@chatroom", None, 1, "a@chatroom\n", "friend"):
+            fixture["contacts"][0]["username"] = value
+            self.invoke(fixture, "pairing-context", error="invalid_response")
+        for patch in ({"partial": True}, {"row_id": ""}, {"row_id": "1"}, {"error": SECRET}):
+            fixture = pairing_fixture()
+            fixture["contacts"][0].update(patch)
+            self.invoke(fixture, "pairing-context", error="incomplete")
+        for field in ("chat_type", "username", "type", "row_id"):
+            fixture = pairing_fixture()
+            del fixture["contacts"][0][field]
+            self.invoke(fixture, "pairing-context", error="incomplete" if field == "row_id" else "invalid_response")
+
+    def test_pairing_sanitizes_bad_json_and_upstream_failure_without_retry(self):
+        for raw, rc, code in [(SECRET, 1, "upstream_error"), ('{"ok":true,"ok":true}', 0, "invalid_response"),
+                              ('{"ok":false}', 0, "upstream_error"), ("{", 0, "invalid_response")]:
+            self.invoke(dict(pairing_fixture(), raw=raw, exit=rc), "pairing-context", error=code)
+        self.assertEqual(self.calls(), [["status", "--strict-read-only"]] * 4)
+        self.invoke(dict(pairing_fixture(reader.PAGE), mutate="contacts", offset=reader.PAGE,
+                         patch={"ok": False, "error": SECRET}), "pairing-context", error="upstream_error")
+        self.assertEqual([c[0] for c in self.calls()[4:]], ["status", "contacts", "contacts"])
+        self.assertTrue(all(c[-1] == "--strict-read-only" for c in self.calls()))
+        self.cmd = [sys.executable, "-c",
+                    f"import sys;sys.path.insert(0,{str(ROOT)!r});from integrations import wx_cli_reader as w;"
+                    "w.TIMEOUT=0.3;sys.exit(w.main())"]
+        self.invoke(dict(pairing_fixture(), sleep=10), "pairing-context", error="timeout")
+        self.env["WX_CLI_BIN"] = str(self.root / "missing")
+        self.invoke(pairing_fixture(), "pairing-context", error="unavailable")
 
     def test_members_complete_unique_same_chat_only(self):
         people = [dict(username=f"person-{i}") for i in range(reader.PAGE + 1)]
@@ -447,3 +609,6 @@ class ExternalReader(unittest.TestCase):
             del self.env["WX_CLI_BIN"]
         self.assertEqual(self.sync([message(1)])["messages"][0]["text"], "合成消息")
         self.assertEqual([args[0] for args in self.calls()], ["history", "timeline"])
+        self.assertEqual(self.invoke(pairing_fixture(), "pairing-context")["groups"], ["alpha@chatroom", GROUP])
+        self.invoke(pairing_fixture(), "pairing-context", "--bad", SECRET, error="invalid_argument")
+        self.invoke(dict(pairing_fixture(), raw=SECRET, exit=7), "pairing-context", error="upstream_error")
