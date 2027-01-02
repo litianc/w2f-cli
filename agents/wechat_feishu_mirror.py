@@ -204,18 +204,26 @@ def group_event_body(row: dict[str, Any], config: dict[str, Any], store: MirrorS
     xml_start = raw.find('<sysmsg')
     if xml_start >= 0:
         try:
-            root = ET.fromstring(raw[xml_start:].strip())
-        except ET.ParseError:
+            from agents.history_cache import xml
+            root = xml(raw[xml_start:].strip(), 65536)
+        except (ValueError, ET.ParseError):
             return '群成员变更（姓名暂不可用）'
         content = root.find('.//content_template')
         template = content.findtext('template') if content is not None else None
         if not template:
             return '群成员变更（姓名暂不可用）'
-        values = {}
+        values = {'history': '聊天记录', 'revoke': ''}
         for link in content.findall('./link_list/link'):
             role = link.get('name', '')
-            if link.get('hidden') == '1' or link.get('type') == 'link_revoke':
+            if role == 'revoke' or link.get('hidden') == '1' or link.get('type') == 'link_revoke':
                 values[role] = ''
+                continue
+            # XML entities are already decoded. Escape only the replacement
+            # text here, preserving the trusted member mention markup below.
+            title = link.find('title')
+            label = ''.join(title.itertext()).strip() if title is not None else ''
+            if role == 'history' or link.get('type') == 'link_history':
+                values[role] = html.escape(label, quote=False) or '聊天记录'
                 continue
             members = link.findall('./memberlist/member')
             if members:
@@ -223,11 +231,13 @@ def group_event_body(row: dict[str, Any], config: dict[str, Any], store: MirrorS
                     (item.findtext('username') or '').strip(),
                     (item.findtext('nickname') or '').strip(),
                 ) for item in members)
+            elif label and link.get('type') != 'link_profile' and role not in {'username', 'names', 'kickoutname'}:
+                values[role] = html.escape(label, quote=False)
         # The local reader's "you" is the WeChat account owner, not the bot
         # or the Feishu reader. Do not guess an inviter ID from a display name.
         template = re.sub(r'^你(?=邀请|将)', '本机微信用户', template)
-        body = re.sub(r'\$([^$]+)\$', lambda match: values.get(
-            match.group(1), '' if match.group(1) == 'revoke' else '成员'), html.escape(template, quote=False))
+        body = re.sub(r'\$([^$]+)\$', lambda match: values.get(match.group(1), '成员'),
+                      html.escape(template, quote=False))
         return body.strip() or '群成员变更（姓名暂不可用）'
 
     # Compatibility with reader versions that flatten members into ID/name
@@ -245,6 +255,9 @@ def group_event_body(row: dict[str, Any], config: dict[str, Any], store: MirrorS
 
 
 def is_group_event(row: dict[str, Any]) -> bool:
+    if 'local_type' in row:
+        if type(row['local_type']) is not int or row['local_type'] != 10000:
+            return False
     raw = str(row.get('text') or row.get('content') or '')
     return (('<sysmsg' in raw and 'sysmsgtemplate' in raw) or '$username$' in raw or '$names$' in raw or
             (str(row.get('sender_wxid') or '').endswith('@chatroom') and
@@ -1014,9 +1027,13 @@ def check_control(config, store):
 
 def send_part(config, store, message, part, arguments):
     check_control(config, store)
-    record = store.prepare_delivery(message['id'], part, arguments, delivery_key(config, message['wechat_message_key'], part))
+    history = part.startswith('join-history-') or part == 'history-unavailable'
+    key = 'join-history' if part.startswith('join-history-') else message['wechat_message_key']
+    record = store.prepare_delivery(message['id'], part, arguments, delivery_key(config, key, part))
     if record['state'] == 'sent':
         return {'data': {'message_id': record['feishu_message_id']}}
+    if history and (record['state'] != 'pending' or record['attempted_at'] is not None):
+        raise DeliveryUncertain('共享历史发送结果待核对')
     if config.get('_attachment'):
         from agents.media_retry import validate_upload
         if record['state'] != 'pending' or record['attempted_at'] is not None:
@@ -1047,7 +1064,7 @@ def send_part(config, store, message, part, arguments):
         if (definite and video and record['state'] in {'sending', 'uncertain'}
                 and str(exc).startswith('resource_invalid:')):
             definite = False
-        store.set_delivery(message['id'], part, 'pending' if definite else 'uncertain', error=safe_error(exc))
+        store.set_delivery(message['id'], part, 'pending' if definite else 'uncertain', error='共享历史发送失败' if history else safe_error(exc))
         if definite:
             with store.connect() as db:
                 db.execute('UPDATE deliveries SET attempted_at=NULL WHERE message_id=? AND part=?', (message['id'],part))
@@ -1126,6 +1143,10 @@ def send_row(config: dict[str, Any], row: dict[str, Any], state: dict[str, Any],
         from agents.manage import profile_list
         profile_list(store)
     check_control(config,store)
+    if row.get('local_type') == 10000:
+        from agents.join_history import deliver
+        if deliver(sys.modules[__name__], config, store, message):
+            return
     # Freeze attribution on the first send attempt so a partially delivered
     # message does not change names when it resumes.
     if str(message.get('idempotency_key') or '').startswith('wx-'):
@@ -1280,7 +1301,7 @@ def video_cover(path):
         return None
     cover = path.with_suffix('.cover.jpg')
     try:
-        result=subprocess.run([encoder,'-v','error','-y','-i',str(path),'-frames:v','1','-vf','scale=640:-2',str(cover)],capture_output=True,timeout=30)
+        result=subprocess.run([encoder,'-v','error','-y','-protocol_whitelist','file','-i',str(path),'-frames:v','1','-vf','scale=640:-2',str(cover)],capture_output=True,timeout=30)
         return cover if result.returncode==0 and cover.exists() else None
     except (OSError,subprocess.TimeoutExpired): return None
 
@@ -1375,6 +1396,8 @@ def recover_once(config,store,reader=source_page):
         if rpc.native(cli):
             for row in batch:
                 kind = row['kind_name']
+                if row.get('local_type') == 10000:
+                    continue
                 if kind in ('file', 'app', 'appmsg', 'text') and row.get('create_time') is not None and file_share(row):
                     requests.append(rpc.descriptor(row, 'file', **pending_options(row)))
                 elif kind in ('image', 'voice') and row.get('create_time') is not None:
@@ -1470,7 +1493,10 @@ def _retry_media_jobs(config, store):
 def expire_failed_media(config,store):
     root=Path(config.get('media_dir',MEDIA_DIR)).expanduser()
     with store.connect() as db:
-        jobs=db.execute("SELECT id,staging_path FROM media_jobs WHERE state IN ('failed','placeholder','manual') AND updated_at<? AND staging_path IS NOT NULL",(time.time()-7*86400,)).fetchall()
+        jobs=db.execute("""SELECT id,staging_path FROM media_jobs
+                           WHERE state IN ('failed','placeholder','manual')
+                             AND COALESCE(source_ref,'') NOT LIKE 'join-history:%'
+                             AND updated_at<? AND staging_path IS NOT NULL""", (time.time()-7*86400,)).fetchall()
         for job in jobs:
             from integrations.file_messages import safe_local
             path = Path(job['staging_path'])

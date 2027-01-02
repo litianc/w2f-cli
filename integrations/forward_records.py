@@ -39,6 +39,22 @@ def _rescue_bare_ampersands(text):
     return _BARE_AMPERSAND.sub('&amp;', text)
 
 
+def field(node, *tags):
+    for tag in tags:
+        value = node.findtext(tag)
+        if value:
+            return value
+    return ''
+
+
+def record_fields(item):
+    """Read a single native record without unescaping or parsing nested XML."""
+    sender = field(item, 'sourcename', 'displayname', 'sendername')
+    body = field(item, 'datadesc', 'content', 'datatitle', 'title', 'des')
+    kind = {'1': 'text','2': 'image','3': 'voice','4': 'video','5': 'link','8': 'file','17': 'forward'}.get(item.get('datatype'))
+    return sender, body, kind
+
+
 def parse_record(raw, depth=0):
     if depth > 4:
         return [{'sender': '未知发言人', 'sender_id': '', 'kind': 'placeholder', 'body': '[嵌套转发层级过深]'}]
@@ -52,12 +68,6 @@ def parse_record(raw, depth=0):
                 root = ET.fromstring(_rescue_bare_ampersands(html.unescape(raw)))
             except (ET.ParseError, TypeError):
                 return []
-    def field(node, *tags):
-        for tag in tags:
-            value = node.findtext(tag)
-            if value:
-                return value
-        return ''
     records = [root] if root.tag in {'datalist', 'recordinfo', 'recorditem'} else root.findall('.//recorditem')
     result = []
     for record in records:
@@ -66,11 +76,11 @@ def parse_record(raw, depth=0):
             continue
         items = record.findall('./dataitem') if record.tag == 'datalist' else record.findall('./datalist/dataitem')
         for item in items:
-            sender = field(item, 'sourcename', 'displayname', 'sendername') or '未知发言人'
+            sender, body, kind = record_fields(item)
+            sender = sender or '未知发言人'
+            kind = kind or 'text'
             sender_id = next((valid for tag in ('dataitemsource/realchatname', 'dataitemsource/fromusr', 'fromusr')
                               if (valid := stable_sender_id(item.findtext(tag)))), '')
-            body = field(item, 'datadesc', 'content', 'datatitle', 'title', 'des')
-            kind = {'1': 'text','2': 'image','3': 'voice','4': 'video','5': 'link','8': 'file','17': 'forward'}.get(item.get('datatype'), 'text')
             if not item.get('datatype'):
                 kind = {'3':'image','43':'video','34':'voice','6':'file','47':'sticker'}.get(field(item,'type'), 'text')
             nested = field(item, 'recorditem') or body

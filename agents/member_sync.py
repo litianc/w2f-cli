@@ -20,8 +20,9 @@ def affected_members(row):
     raw=str(row.get('content') or row.get('text') or '')
     start=raw.find('<sysmsg')
     if start<0:return []
-    try:root=ET.fromstring(raw[start:].strip())
-    except ET.ParseError:return []
+    from agents.history_cache import xml
+    try:root=xml(raw[start:].strip(), 65536)
+    except (ValueError, ET.ParseError):return []
     if root.tag!='sysmsg' or root.get('type')!='sysmsgtemplate':return []
     content=root.find('.//content_template')
     if content is None:return []
