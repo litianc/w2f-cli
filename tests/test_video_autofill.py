@@ -305,10 +305,9 @@ class VideoAutofill(unittest.TestCase):
             self.assertEqual(self.uploads, [])
         self.assert_clean()
 
-    @unittest.skipUnless(sys.platform == 'darwin', 'macOS system aliases and APFS clone')
     def test_system_prefix_aliases_clone_and_copy_fallback(self):
         from integrations import snapshot_io
-        for base in ('/var/tmp', '/tmp'):
+        for base in (('/var/tmp', '/tmp') if sys.platform == 'darwin' else (None,)):
             with tempfile.TemporaryDirectory(dir=base) as tmp:
                 path = Path(tmp) / 'clip.mp4'
                 path.write_bytes(MP4)
@@ -317,7 +316,10 @@ class VideoAutofill(unittest.TestCase):
                            _reader=self.config['wechat_reader'])
                 with patch.object(snapshot_io, 'clone', side_effect=OSError) as clone:
                     staged, _ = mirror.stage_media(row, 'video')
-                    clone.assert_called_once()
+                    if sys.platform == 'darwin' and path.stat().st_dev == self.stage.stat().st_dev:
+                        clone.assert_called_once()
+                    else:
+                        clone.assert_not_called()
                 self.assertEqual(Path(staged).read_bytes(), MP4)
                 video_messages.discard(staged)
                 self.assertEqual(path.read_bytes(), MP4)
@@ -445,15 +447,20 @@ class VideoAutofill(unittest.TestCase):
             self.assertFalse(caught.exception.uncertain)
         self.assert_clean()
 
-    @unittest.skipIf(os.name == 'nt', 'Windows directory junction covered separately')
     def test_leaf_symlink_and_unscoped_parent_link_are_rejected(self):
         self.ready()
         self.config.pop('resource_roots')
-        leaf = self.cache / 'leaf.mp4'
-        leaf.symlink_to(self.src)
         alias = self.root / 'alias'
-        alias.symlink_to(self.cache, target_is_directory=True)
-        self.paths = [leaf, alias / 'clip.mp4']
+        self.paths = [alias / 'clip.mp4']
+        if os.name == 'nt':
+            import _winapi
+            _winapi.CreateJunction(str(self.cache), str(alias))
+            self.addCleanup(alias.rmdir)
+        else:
+            alias.symlink_to(self.cache, target_is_directory=True)
+            leaf = self.cache / 'leaf.mp4'
+            leaf.symlink_to(self.src)
+            self.paths.append(leaf)
         self.deliver()
         self.now += self.delay()
         self.retry()
