@@ -65,7 +65,8 @@ def _local_only(transport, secret):
 
 
 def _bound_account(config, thumbnail):
-    account = Path(config['macos_wxcdn_account_dir'])
+    account = remote.local_path(Path(config['macos_wxcdn_account_dir']))
+    thumbnail = remote.local_path(thumbnail)
     wxid = config['macos_wxcdn_wxid']
     source = config['macos_wxcdn_source_account']
     if (not isinstance(source, str) or not source.strip() or source != config.get('source_account')
@@ -156,7 +157,7 @@ def _cache(fd, payload, suffix, limit):
 def _fetch(config, row, preview, transport, deadline, validate):
     fileid, secret = _ticket(row)
     account, wxid, source = _bound_account(config, row['_wxcdn_thumbnail'])
-    root = Path(config['data_dir']).expanduser() / 'wxcdn'
+    root = remote.local_path(Path(config['data_dir']).expanduser() / 'wxcdn')
     if any(part.lower() in {'xwechat_files', 'com.tencent.xinwechat'} for part in root.parts):
         raise ValueError
     limit = config.get('macos_wxcdn_max_bytes', 16 * 1024 * 1024)

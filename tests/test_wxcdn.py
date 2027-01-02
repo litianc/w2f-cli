@@ -7,6 +7,7 @@ import io
 import json
 import os
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -126,10 +127,13 @@ class Contract(unittest.TestCase):
 
 
 class Synthetic:
+    # Preserve Darwin's alias spelling all the way to the Worker.
+    tmpdir = '/var/tmp' if sys.platform == 'darwin' else None
+
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(dir=self.tmpdir)
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
+        self.root = Path(tmp.name)
         self.account = self.root / 'xwechat_files' / (ACCOUNT + '_12ab')
         self.proof = self.account.parent / 'all_users' / 'config'
         self.proof.mkdir(parents=True)
@@ -226,10 +230,91 @@ class Synthetic:
             self.assertEqual(self.store.message_state(mirror.message_key(row)), 'sent')
         self.check_wire()
 
+    @contextlib.contextmanager
+    def loopback(self, handler):
+        with HTTPServer(('127.0.0.1', 0), handler) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+            thread.start()
+            try:
+                self.config['macos_wxcdn_base_url'] = 'http://127.0.0.1:' + str(server.server_port)
+                with patch.object(remote, 'request', HTTP_REQUEST):
+                    yield
+            finally:
+                server.shutdown()
+                thread.join()
+
+
+if sys.platform == 'darwin':
+    class DarwinVarTmp(Synthetic, unittest.TestCase):
+        def test_alias_directory_still_pins_every_component(self):
+            with remote.directory(self.root) as fd:
+                self.assertTrue(os.path.samestat(os.fstat(fd), self.root.stat()))
+            linked = self.root / 'alias'
+            linked.symlink_to(self.account)
+            with self.assertRaises(OSError), remote.directory(linked / 'msg'):
+                self.fail('nested symlink accepted')
+
+        def test_alias_worker_delivery_and_shared_state(self):
+            seen = []
+            original = image('JPEG')
+
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                    seen.append((self.command, self.path))
+                    payload = GRANT if self.command == 'POST' else encrypt(original)
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+                do_POST = do_GET
+
+            raw = self.root
+            self.assertEqual(raw.parent, Path(self.tmpdir))
+            private = Path('/private') / raw.relative_to('/')
+            with self.loopback(Handler):
+                for data, account, thumb in ((raw, raw, raw), (private, raw, private),
+                                             (private, private, raw), (raw, private, private)):
+                    with self.subTest(data=data, account=account, thumb=thumb):
+                        self.config['data_dir'] = str(data)
+                        self.config['macos_wxcdn_account_dir'] = str(account / self.account.relative_to(raw))
+                        self.resources[0]['local_path'] = str(thumb / self.thumb.relative_to(raw))
+                        before = len(seen)
+                        self.deliver_pair()
+                        expected = [('POST', '/token')] if not before else []
+                        expected.append(('GET', '/download?fileid=' + FILEID + '&type=orig'))
+                        self.assertEqual(seen[before:], expected)
+                        self.assertEqual(self.images[-1], original)
+                        self.assertNotIn('缩略图', repr(self.sent[-3]))
+                        upload = self.sent[-2]
+                        self.assertEqual(Path(upload[upload.index('--image') + 1]).parent, private / 'wxcdn')
+            self.assertEqual(len(list(self.cache.glob('*.json'))), 1)
+            self.assertEqual(self.store.list_media_failures(), [])
+
+    class DarwinTmp(DarwinVarTmp):
+        tmpdir = '/tmp'
+
 
 # POSIX descriptor and flock behavior is exercised on both macOS and Linux CI.
 if os.name == 'posix':
     class Worker(Synthetic, unittest.TestCase):
+        def test_alias_matching_is_lexical_and_darwin_only(self):
+            with patch.object(remote, 'sys', SimpleNamespace(platform='darwin')):
+                for root in ('/var', '/tmp'):
+                    self.assertEqual(remote.local_path(Path(root)), Path('/private' + root))
+                for value in ('/various/a', '/tmp-old/b', '/root/tmp/c', '/private/var/tmp/d'):
+                    self.assertEqual(remote.local_path(Path(value)), Path(value))
+                for value in ('var/a', 'tmp/b', '//tmp/c', '/var/tmp/../d', '/tmp/a/../../e'):
+                    with self.assertRaises(ValueError):
+                        remote.local_path(Path(value))
+            with patch.object(remote, 'sys', SimpleNamespace(platform='linux')):
+                for value in ('/var/tmp/a', '/tmp/b'):
+                    self.assertEqual(remote.local_path(Path(value)), Path(value))
+
         def test_success_private_dedup_receipts_and_redaction(self):
             with patch.object(remote, 'proof', wraps=remote.proof) as proof:
                 self.deliver_pair()
@@ -381,6 +466,18 @@ if os.name == 'posix':
                     item.unlink()
                     moved.rename(item)
             self.assertFalse(self.calls)
+            # Even a private, byte-identical target inside wxcdn must be rejected.
+            moved = path.with_suffix('.moved')
+            path.rename(moved)
+            path.symlink_to(moved.name)
+            try:
+                self.assertIsNone(self.fetch())
+                self.assertTrue(path.is_symlink())
+                self.assertEqual(moved.read_bytes(), image())
+                self.assertEqual([call[1] for call in self.calls], ['GET'])
+            finally:
+                path.unlink()
+                moved.rename(path)
             path.write_bytes(b'existing-content')
             self.assertIsNone(self.fetch())
             self.assertEqual(path.read_bytes(), b'existing-content')
@@ -487,22 +584,14 @@ if os.name == 'posix':
 
                 do_POST = do_GET
 
-            with HTTPServer(('127.0.0.1', 0), Handler) as server:
-                thread = threading.Thread(target=server.serve_forever, daemon=True)
-                thread.start()
-                try:
-                    self.config['macos_wxcdn_base_url'] = 'http://127.0.0.1:' + str(server.server_port)
-                    with patch.object(remote, 'request', HTTP_REQUEST):
-                        self.assertEqual(self.fetch().read_bytes(), image('JPEG'))
-                        for _ in range(3):
-                            self.assertIsNone(self.fetch(macos_wxcdn_max_bytes=2048))
-                            state = next(self.cache.glob('*.json'))
-                            data = json.loads(state.read_text())
-                            data.pop('pause', None)
-                            state.write_text(json.dumps(data))
-                finally:
-                    server.shutdown()
-                    thread.join()
+            with self.loopback(Handler):
+                self.assertEqual(self.fetch().read_bytes(), image('JPEG'))
+                for _ in range(3):
+                    self.assertIsNone(self.fetch(macos_wxcdn_max_bytes=2048))
+                    state = next(self.cache.glob('*.json'))
+                    data = json.loads(state.read_text())
+                    data.pop('pause', None)
+                    state.write_text(json.dumps(data))
             self.assertFalse(replies)
             self.assertEqual(len(seen), 5)
             for method, path, headers, body in seen:

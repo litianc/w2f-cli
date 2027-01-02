@@ -9,6 +9,7 @@ import re
 import secrets
 import ssl
 import stat
+import sys
 import time
 from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
@@ -67,11 +68,19 @@ def request(origin, method, path, headers, body, limit, deadline):
         conn.close()
 
 
+def local_path(path: Path) -> Path:
+    """Expand only Darwin's two system aliases, without following any links."""
+    if path.anchor != '/' or '..' in path.parts or len(path.parts) < 2:
+        raise ValueError
+    if sys.platform == 'darwin' and path.parts[1] in ('var', 'tmp'):
+        return Path('/private').joinpath(*path.parts[1:])
+    return path
+
+
 @contextmanager
 def directory(path: Path, *, private=False):
     """Pin each path component. Only the final private directory may be created."""
-    if path.anchor != '/' or '..' in path.parts or len(path.parts) < 2:
-        raise ValueError
+    path = local_path(path)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open('/', flags)
     try:
