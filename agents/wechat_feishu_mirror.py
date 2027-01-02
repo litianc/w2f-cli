@@ -758,6 +758,10 @@ def stage_media(row: dict[str, Any], kind: str) -> tuple[str | None, bool]:
             media_dir = Path(row.get('media_dir') or MEDIA_DIR)
             return stage_voice_resource(dict(row, _voice=value), media_dir, str(row.get('binding_id', 1))), False
     local_candidates, thumbnail_only = reader_media_result(row)
+    if kind == 'image' and row.get('_wxcdn_candidate') is True:
+        # Evidence must come from this reader lookup, never a message field.
+        row['_wxcdn_thumbnail'] = (local_candidates[0] if thumbnail_only
+            and len(local_candidates) == 1 and local_candidates[0].name.endswith('_t.dat') else None)
     # Grace checks already have a validated preview. Only consider explicit
     # originals here; a fresh cache scan or URL download extends that wait.
     if original_deadline is not None and (time.monotonic() >= original_deadline
@@ -822,7 +826,10 @@ def stage_media(row: dict[str, Any], kind: str) -> tuple[str | None, bool]:
             break
     if original_deadline is not None:
         return None, True
-    url = media_url(row, kind=kind)
+    # Ordinary macOS image XML contains opaque CDN tickets. Never interpret
+    # a message-supplied ticket (even a URL-shaped one) as a destination.
+    url = None if (sys.platform == 'darwin' and kind == 'image'
+                   and row.get('local_type') == 3) else media_url(row, kind=kind)
     if not url or not url.startswith(("http://", "https://")):
         if last_error:
             raise last_error
