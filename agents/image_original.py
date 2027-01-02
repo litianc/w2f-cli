@@ -1,6 +1,7 @@
 """Persist ordinary-image quality and explicitly recover a delivered preview."""
 import hashlib
 import json
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -30,11 +31,12 @@ def _saved_snapshot(mirror, store, key, receipt):
     return None
 
 
-def _snapshot(mirror, store, key, path, preview=False, reason=None):
+def _snapshot(mirror, store, key, path, preview=False, reason=None, *, retain_source=False):
     source = Path(path)
     payload = source.read_bytes()
     digest = hashlib.sha256(payload).hexdigest()
-    frozen = source.with_name(f'{source.stem}-{key.split(":")[0]}-{digest[:16]}{source.suffix}')
+    scope = key.replace(':', '-') if retain_source else key.split(':')[0]
+    frozen = source.with_name(f'{source.stem}-{scope}-{digest[:16]}{source.suffix}')
     if frozen.is_symlink():
         raise mirror.DeliveryUncertain('图片发送快照路径异常，请先核对飞书回执')
     # NamedTemporaryFile gives private permissions and avoids a partial file
@@ -48,7 +50,8 @@ def _snapshot(mirror, store, key, path, preview=False, reason=None):
         temporary.unlink(missing_ok=True)
     saved = {'path': str(frozen), 'sha256': digest, 'thumbnail_only': bool(preview), 'reason': reason}
     store.save_setting(key, saved)
-    mirror.cleanup_staged(path)
+    if not retain_source:
+        mirror.cleanup_staged(path)
     return saved
 
 
@@ -79,10 +82,13 @@ def _wait_for_original(mirror, config, store, message, row, saved):
         mirror.check_control(config, store)
         if time.monotonic() >= deadline:
             break
+        lookup = {**row, '_image_lookup_deadline': deadline}
         try:
-            path, preview = mirror.stage_media({**row, '_image_lookup_deadline': deadline}, 'image')
+            path, preview = mirror.stage_media(lookup, 'image')
         except mirror.CliError:
             continue  # Keep the already validated preview as the fallback.
+        if lookup.get('_wxcdn_thumbnail') != row.get('_wxcdn_thumbnail'):
+            row.pop('_wxcdn_thumbnail', None)
         if path and not preview:
             old_path = saved['path']
             saved = _snapshot(mirror, store, f'image-selection:{message["id"]}', path, False)
@@ -95,6 +101,10 @@ def _wait_for_original(mirror, config, store, message, row, saved):
 def stage_initial(mirror, store, message, row, *, config=None):
     key = f'image-selection:{message["id"]}'
     receipt = store.delivery(message['id'], 'media')
+    config = config or {}
+    candidate = (sys.platform == 'darwin' and config.get('macos_wxcdn_enabled') is True
+                 and not receipt and not config.get('_retry_media') and row.get('local_type') == 3)
+    row = dict(row, _wxcdn_candidate=candidate, _wxcdn_thumbnail=None)
     saved = _saved_snapshot(mirror, store, key, receipt)
     if not saved:
         path, preview = mirror.stage_media(row, 'image')
@@ -116,7 +126,18 @@ def stage_initial(mirror, store, message, row, *, config=None):
         else:
             mirror.cleanup_staged(path)
     if saved['thumbnail_only'] and not receipt:
-        saved = _wait_for_original(mirror, config or {}, store, message, row, saved)
+        saved = _wait_for_original(mirror, config, store, message, row, saved)
+        if candidate and saved['thumbnail_only'] and row.get('_wxcdn_thumbnail'):
+            from agents.wxcdn_image import upgrade
+            cached = upgrade(config, row, saved['path'])
+            if cached:
+                old_path = saved['path']
+                try:
+                    saved = _snapshot(mirror, store, key, cached, retain_source=True)
+                except (OSError, mirror.DeliveryUncertain):
+                    pass  # No delivery attempted. Keep the known good preview.
+                else:
+                    mirror.cleanup_staged(old_path)
     _update_rejected_path(store, message['id'], 'media', saved['path'])
     return saved['path'], saved['thumbnail_only']
 
