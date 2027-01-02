@@ -39,6 +39,7 @@ ERRORS = {
     "snapshot_unstable": "两次读取的消息范围不一致，保留游标",
     "name_unavailable": "缺少唯一可信的群名称",
     "members_incomplete": "缺少群身份、总数或完整成员快照，请人工核验",
+    "pairing_unverified": "无法核验唯一登录账号及完整通讯录快照，已暂停配对",
     "unsupported": "上游不提供可验证的专用资源契约，请使用 media",
     "not_ready": "读取器或钥匙串未就绪",
     "disconnected": "变更流中断，请从持久游标重读",
@@ -338,6 +339,76 @@ def contacts(cli, args):
     return {"contacts": rows[:args.limit]}
 
 
+def pairing_proof(data):
+    # Explicit extension, not a claim about stock 2.0.11. Readiness and a
+    # configured database (even one with a wxid) cannot attest a live login.
+    proof = data.get("w2f_pairing_v1")
+    require(isinstance(proof, dict) and set(proof) == {
+        "logged_in_accounts", "snapshot_id", "total", "complete"
+    } and proof["complete"] is True, "pairing_unverified")
+    accounts = proof["logged_in_accounts"]
+    require(isinstance(accounts, list) and len(accounts) == 1 and string(accounts[0])
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", accounts[0])
+            and string(proof["snapshot_id"]) and integer(proof["total"]), "pairing_unverified")
+    return accounts[0], proof["snapshot_id"], proof["total"]
+
+
+def require_ready(status):
+    check_complete(status)
+    require(status.get("readiness") == "ready" and status.get("live_read_ok") is True
+            and not status.get("blocked_by") and not status.get("degraded_by"), "not_ready")
+
+
+def pairing_status(cli):
+    data = cli.call("status")
+    require_ready(data.get("status"))
+    require(data.get("has_more", False) is False, "incomplete")
+    return pairing_proof(data)
+
+
+def pairing_context(cli, args):
+    # Finish before client.pairing.context's 10 s process timeout so the
+    # upstream child can be killed and reaped on a slow scan.
+    cli.deadline = min(cli.deadline, time.monotonic() + 8)
+    proof = pairing_status(cli)
+    account, _, total = proof
+    records, groups = set(), set()
+    while True:
+        offset = len(records)
+        data = cli.call("contacts", "--limit", str(PAGE), "--offset", str(offset))
+        require(pairing_proof(data) == proof, "pairing_unverified")
+        rows, more = page(data, "contacts", PAGE, offset)
+        query = data["query"]
+        require(data.get("total") == total and query.get("total", total) == total, "incomplete")
+        for source in (data, query):
+            require(not any(source.get(k) for k in ("keyword", "label", "label_id", "type_filter",
+                                                     "cursor", "next_cursor")), "incomplete")
+        if "next_offset" in data:
+            require(data["next_offset"] == query.get("next_offset")
+                    and (not more or integer(data["next_offset"])), "incomplete")
+        for row in rows:
+            check_complete(row)
+            # Distinct source rows may identify the same group. A repeated
+            # source row must never count towards the unfiltered total.
+            record = row.get("row_id")
+            require(string(record) and record == record.strip() and record not in records, "incomplete")
+            records.add(record)
+            username, kind = row.get("username"), row.get("type")
+            require(string(username) and kind in ("friend", "group", "official_account", "corp_im",
+                                                  "clawbot", "stranger", "other")
+                    and string(row.get("chat_type")))
+            if kind == "group":
+                require(row["chat_type"] in ("group", "official_account", "bot", "folded", "private"))
+            if kind == "group" and row["chat_type"] == "group":
+                require(re.fullmatch(r"[A-Za-z0-9_-]{1,128}@chatroom", username))
+                groups.add(username)
+        if not more:
+            break
+    require(len(records) == total, "incomplete")
+    require(pairing_status(cli) == proof, "pairing_unverified")
+    return dict(account=account, groups=sorted(groups))
+
+
 def members(cli, args):
     group = args.chatroom_id or args.talker
     require(group and group.endswith("@chatroom") and args.offset == 0
@@ -454,8 +525,7 @@ def readiness(cli, args):
             and not keys.get("code"), "not_ready")
     data = cli.call(args.command)
     status = (data["doctor"] if args.command == "doctor" else data)["status"]
-    require(status.get("readiness") == "ready" and status.get("live_read_ok") is True
-            and not status.get("blocked_by") and not status.get("degraded_by"), "not_ready")
+    require_ready(status)
     return dict(ready=True, keychain_ready=True, live_read_ok=True)
 
 
@@ -535,6 +605,7 @@ def arguments():
     mode = command("contacts", contacts, 30).add_mutually_exclusive_group(required=True)
     mode.add_argument("--groups-only", action="store_true")
     mode.add_argument("--friends-only", action="store_true")
+    command("pairing-context", pairing_context)
     group = command("members", members, 10000)
     group.add_argument("talker", nargs="?")
     group.add_argument("--chatroom-id")
